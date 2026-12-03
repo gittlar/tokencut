@@ -1,0 +1,278 @@
+"""Typer CLI for TokenCut."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from rich.console import Console
+from rich.panel import Panel
+from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+from rich.table import Table
+
+from tokencut.config import PRESET_DESCRIPTIONS, PRESETS, CompressionConfig, OutputMode, PresetName
+from tokencut.media import format_timestamp, probe_video
+from tokencut.pipeline import CompressionResult, compress_video
+from tokencut.remote import is_url, probe_remote_video
+from tokencut.tokens import estimate_dry_run
+
+app = typer.Typer(
+    name="tokencut",
+    help="Compress long videos for multimodal LLMs by 10-30x in token usage.",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+def _print_result_report(result: CompressionResult) -> None:
+    """Render an ASCII-safe Rich summary table for compression output."""
+    s = result.token_stats
+    table = Table(title=f"TokenCut Summary: {result.video_name}", show_header=True, header_style="bold cyan")
+    table.add_column("Metric", style="bold")
+    table.add_column("Original", justify="right")
+    table.add_column("Compressed", justify="right", style="green")
+    table.add_column("Savings", justify="right", style="bold yellow")
+
+    table.add_row(
+        "Gemini (Standard 1 FPS)",
+        f"{s.original_video_tokens_standard:,} tok",
+        f"{s.compressed_total_gemini:,} tok",
+        f"{s.compression_ratio_standard}x ({s.savings_percent_standard}%)",
+    )
+    table.add_row(
+        "Gemini (Low-Res)",
+        f"{s.original_video_tokens_low:,} tok",
+        f"{s.compressed_total_gemini:,} tok",
+        f"{s.compression_ratio_low}x ({s.savings_percent_low}%)",
+    )
+    table.add_row(
+        "Claude Vision (Images + Text)",
+        "N/A (no native video)",
+        f"{s.compressed_total_claude:,} tok",
+        "Unlocked",
+    )
+    table.add_row(
+        "GPT-4o High-Detail (Images + Text)",
+        "N/A (no native video)",
+        f"{s.compressed_total_openai:,} tok",
+        "Unlocked",
+    )
+    table.add_row(
+        "Est. Gemini Pro Input Cost",
+        f"${s.estimated_cost_original_usd:.4f}",
+        f"${s.estimated_cost_compressed_usd:.4f}",
+        f"-${max(0.0, s.estimated_cost_original_usd - s.estimated_cost_compressed_usd):.4f}",
+    )
+
+    console.print()
+    console.print(table)
+
+    details = [
+        f"[bold]Duration:[/bold] {format_timestamp(result.duration_sec)} ({result.duration_sec:.1f}s) | [bold]Elapsed:[/bold] {result.elapsed_sec}s",
+        f"[bold]Keyframes:[/bold] {result.keyframes_count} frames -> {result.grids_count} contact-sheet grid(s)",
+        f"[bold]Transcript tokens:[/bold] {s.transcript_tokens:,} | [bold]Grid image tokens (Gemini):[/bold] {s.compressed_image_tokens_gemini:,}",
+        f"[bold]Output dir:[/bold] {result.output_dir}",
+    ]
+    if result.pdf_path:
+        details.append(f"[bold]AI PDF (single file):[/bold] {result.pdf_path}")
+    if result.prompt_path:
+        details.append(f"[bold]Prompt bundle:[/bold] {result.prompt_path}")
+    if result.transcript_path:
+        details.append(f"[bold]Transcript:[/bold] {result.transcript_path}")
+    if result.mp4_path:
+        details.append(f"[bold]AI MP4 (1 FPS):[/bold] {result.mp4_path}")
+    details.append(f"[bold]Manifest:[/bold] {result.manifest_path}")
+
+    console.print(Panel("\n".join(details), title="Artifacts", border_style="cyan"))
+
+
+@app.command()
+def compress(
+    source: Annotated[str, typer.Argument(help="Local video file path or remote URL (e.g. YouTube).")],
+    output_dir: Annotated[Path | None, typer.Option("-o", "--output", help="Output directory.")] = None,
+    preset: Annotated[PresetName, typer.Option("--preset", help="Compression preset.")] = PresetName.BALANCED,
+    mode: Annotated[
+        OutputMode, typer.Option("--mode", help="Output mode: bundle, pdf, mp4, both, or all.")
+    ] = OutputMode.BUNDLE,
+    grid: Annotated[str | None, typer.Option("--grid", help="Contact-sheet layout, e.g. 2x2 or 3x3.")] = None,
+    tile_width: Annotated[
+        int | None, typer.Option("--tile-width", min=128, max=1920, help="Tile width in pixels.")
+    ] = None,
+    max_frames: Annotated[
+        int | None, typer.Option("--max-frames", min=2, help="Hard limit on kept keyframes.")
+    ] = None,
+    subtitles: Annotated[
+        Path | None, typer.Option("--subtitles", exists=True, dir_okay=False, help="Existing .srt or .vtt file.")
+    ] = None,
+    whisper_model: Annotated[str, typer.Option("--whisper-model", help="faster-whisper model size.")] = "base",
+    language: Annotated[
+        str | None, typer.Option("--language", help="Spoken language code (e.g. en, ru).")
+    ] = None,
+    no_audio: Annotated[bool, typer.Option("--no-audio", help="Skip audio transcription.")] = False,
+    ignore_webcam: Annotated[
+        bool | None,
+        typer.Option(
+            "--ignore-webcam/--no-ignore-webcam",
+            help="Suppress persistent corner webcam motion (defaults to preset setting).",
+        ),
+    ] = None,
+    force_whisper: Annotated[
+        bool, typer.Option("--force-whisper", help="Run local Whisper even when remote subtitles exist.")
+    ] = False,
+    keep_download: Annotated[
+        bool, typer.Option("--keep-download", help="Keep downloaded remote video inside output directory.")
+    ] = False,
+) -> None:
+    """Compress a long video or URL into an LLM-ready bundle, PDF, and/or 1-FPS MP4."""
+    remote = is_url(source)
+    if not remote:
+        local_path = Path(source)
+        if not local_path.is_file():
+            console.print(f"[red]Error:[/red] Video file not found: {source}")
+            raise typer.Exit(code=2)
+
+    try:
+        cfg = CompressionConfig.from_preset(
+            preset=preset,
+            mode=mode,
+            grid=grid,
+            tile_width=tile_width,
+            max_frames=max_frames,
+            subtitles_path=subtitles,
+            whisper_model=whisper_model,
+            language=language,
+            transcribe=not no_audio,
+            ignore_webcam=ignore_webcam,
+            force_whisper=force_whisper,
+            keep_download=keep_download,
+        )
+    except Exception as exc:
+        console.print(f"[red]Configuration error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    with Progress(
+        SpinnerColumn(spinner_name="line"),
+        TextColumn("[bold cyan]{task.description}"),
+        BarColumn(bar_width=28),
+        TextColumn("{task.percentage:>3.0f}%"),
+        TimeElapsedColumn(),
+        console=console,
+    ) as progress:
+        task_id = progress.add_task("Starting...", total=100)
+
+        if remote:
+            stage_weights = {
+                "download": (0, 25),
+                "probe": (25, 30),
+                "transcribe": (30, 55),
+                "sample": (55, 85),
+                "compose": (85, 100),
+            }
+        else:
+            stage_weights = {
+                "probe": (0, 5),
+                "transcribe": (5, 45),
+                "sample": (45, 85),
+                "compose": (85, 100),
+            }
+
+        def _on_progress(stage: str, frac: float, message: str) -> None:
+            start_pct, end_pct = stage_weights.get(stage, (0, 100))
+            overall = start_pct + (end_pct - start_pct) * max(0.0, min(1.0, frac))
+            progress.update(task_id, completed=overall, description=message)
+
+        try:
+            result = compress_video(
+                video_path=source if remote else Path(source),
+                output_dir=output_dir,
+                config=cfg,
+                progress_cb=_on_progress,
+            )
+        except Exception as exc:
+            console.print(f"\n[red]Compression failed:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+    _print_result_report(result)
+
+
+@app.command()
+def estimate(
+    source: Annotated[str, typer.Argument(help="Local video file path or remote URL (e.g. YouTube).")],
+    preset: Annotated[PresetName, typer.Option("--preset", help="Preset to estimate with.")] = PresetName.BALANCED,
+    max_frames: Annotated[
+        int | None, typer.Option("--max-frames", min=2, help="Optional max keyframes budget.")
+    ] = None,
+    no_audio: Annotated[bool, typer.Option("--no-audio", help="Estimate without audio transcription.")] = False,
+) -> None:
+    """Estimate original vs compressed token usage without processing the video."""
+    try:
+        if is_url(source):
+            info = probe_remote_video(source)
+        else:
+            local_path = Path(source)
+            if not local_path.is_file():
+                console.print(f"[red]Error:[/red] Video file not found: {source}")
+                raise typer.Exit(code=2)
+            info = probe_video(local_path)
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        console.print(f"[red]Probe failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    cfg = CompressionConfig.from_preset(preset=preset, max_frames=max_frames, transcribe=not no_audio)
+    est = estimate_dry_run(info, cfg)
+    s = est["token_stats"]
+
+    table = Table(title=f"Token Estimate ({preset.value}): {info.path.name}", header_style="bold cyan")
+    table.add_column("Metric", style="bold")
+    table.add_column("Value", justify="right")
+
+    table.add_row("Duration", f"{format_timestamp(info.duration_sec)} ({info.duration_sec:.1f}s)")
+    table.add_row("Resolution / FPS", f"{info.width}x{info.height} @ {info.fps:.2f} fps")
+    table.add_row(
+        "Estimated Keyframes / Grids",
+        f"~{est['estimated_keyframes']} frames -> ~{est['estimated_grids']} grids ({est['grid_dimensions']})",
+    )
+    table.add_row("Original Gemini (Standard)", f"{s.original_video_tokens_standard:,} tokens (${s.estimated_cost_original_usd:.4f})")
+    table.add_row("Original Gemini (Low-Res)", f"{s.original_video_tokens_low:,} tokens")
+    table.add_row("Estimated Compressed (Gemini)", f"{s.compressed_total_gemini:,} tokens (${s.estimated_cost_compressed_usd:.4f})")
+    table.add_row("Estimated Compressed (Claude)", f"{s.compressed_total_claude:,} tokens")
+    table.add_row("Estimated Compressed (GPT-4o)", f"{s.compressed_total_openai:,} tokens")
+    table.add_row("Projected Compression", f"{s.compression_ratio_standard}x ({s.savings_percent_standard}% saved)")
+
+    console.print(table)
+
+
+@app.command()
+def presets() -> None:
+    """List all built-in TokenCut compression presets."""
+    table = Table(title="TokenCut Built-in Presets", header_style="bold cyan")
+    table.add_column("Preset", style="bold green", no_wrap=True, min_width=8)
+    table.add_column("FPS", justify="right", no_wrap=True)
+    table.add_column("Thresh", justify="right", no_wrap=True)
+    table.add_column("Gap", justify="right", no_wrap=True)
+    table.add_column("Layout", justify="center", no_wrap=True)
+    table.add_column("Best For")
+
+    for name in PresetName:
+        p = PRESETS[name]
+        table.add_row(
+            name.value,
+            f"{p['sample_fps']}",
+            f"{p['change_threshold']}",
+            f"{p['min_interval_sec']:.0f}-{p['max_gap_sec']:.0f}s",
+            f"{p['grid']}@{p['tile_width']}",
+            PRESET_DESCRIPTIONS[name],
+        )
+
+    console.print(table)
+
+
+@app.command()
+def mcp() -> None:
+    """Run the TokenCut MCP server over stdio."""
+    from tokencut.mcp_server import run_mcp_server
+
+    run_mcp_server()

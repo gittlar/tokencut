@@ -1,0 +1,243 @@
+"""End-to-end compression pipeline orchestration."""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from pydantic import BaseModel
+
+from tokencut.composer import (
+    GridArtifact,
+    compose_ai_mp4,
+    compose_ai_pdf,
+    compose_grids,
+    write_bundle_docs,
+)
+from tokencut.config import CompressionConfig, OutputMode
+from tokencut.media import VideoInfo, probe_video
+from tokencut.remote import download_remote_video, is_url, sanitize_filename
+from tokencut.sampler import sample_keyframes
+from tokencut.tokens import TokenStats, calculate_token_stats
+from tokencut.transcriber import Transcript, transcribe_audio
+
+ProgressCallback = Callable[[str, float, str], None]
+
+
+class CompressionResult(BaseModel):
+    """Structured result returned by `compress_video`."""
+
+    output_dir: Path
+    video_name: str
+    duration_sec: float
+    has_audio: bool
+    keyframes_count: int
+    grids_count: int
+    grid_paths: list[Path]
+    pdf_path: Path | None = None
+    mp4_path: Path | None = None
+    prompt_path: Path | None = None
+    transcript_path: Path | None = None
+    manifest_path: Path
+    token_stats: TokenStats
+    elapsed_sec: float
+
+
+def _emit(progress_cb: ProgressCallback | None, stage: str, frac: float, message: str) -> None:
+    if progress_cb is not None:
+        progress_cb(stage, frac, message)
+
+
+def compress_video(
+    video_path: Path | str,
+    output_dir: Path | None = None,
+    config: CompressionConfig | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> CompressionResult:
+    """Run the full TokenCut compression pipeline on a local video file or remote URL."""
+    t0 = time.perf_counter()
+    cfg = config or CompressionConfig()
+    effective_cfg = cfg.model_copy(deep=True)
+
+    remote_temp_dir: Path | None = None
+    grid_temp_dir: Path | None = None
+
+    try:
+        if is_url(video_path):
+            url = str(video_path).strip()
+            if output_dir is not None:
+                target_dir = Path(output_dir).resolve()
+            else:
+                target_dir = None
+
+            if cfg.keep_download and target_dir is not None:
+                dl_dir = target_dir / "_source"
+            else:
+                remote_temp_dir = Path(tempfile.mkdtemp(prefix="tokencut_remote_"))
+                dl_dir = remote_temp_dir
+
+            def _download_cb(frac: float, msg: str) -> None:
+                _emit(progress_cb, "download", frac, msg)
+
+            dl = download_remote_video(
+                url=url,
+                dest_dir=dl_dir,
+                language=cfg.language,
+                fetch_subtitles=(cfg.transcribe and cfg.subtitles_path is None and not cfg.force_whisper),
+                progress_cb=_download_cb,
+            )
+            src_path = dl.video_path
+            safe_stem = sanitize_filename(dl.title, fallback=dl.video_id)
+            display_name = f"{safe_stem}{src_path.suffix}"
+            if target_dir is None:
+                target_dir = (Path.cwd() / f"{safe_stem}_tokencut").resolve()
+                if cfg.keep_download:
+                    saved_src_dir = target_dir / "_source"
+                    saved_src_dir.mkdir(parents=True, exist_ok=True)
+                    moved_video = saved_src_dir / src_path.name
+                    shutil.move(str(src_path), str(moved_video))
+                    src_path = moved_video
+                    if dl.subtitle_path and dl.subtitle_path.is_file():
+                        moved_sub = saved_src_dir / dl.subtitle_path.name
+                        shutil.move(str(dl.subtitle_path), str(moved_sub))
+                        dl_sub: Path | None = moved_sub
+                    else:
+                        dl_sub = None
+                else:
+                    dl_sub = dl.subtitle_path
+            else:
+                dl_sub = dl.subtitle_path
+
+            if effective_cfg.subtitles_path is None and dl_sub is not None and not effective_cfg.force_whisper:
+                effective_cfg.subtitles_path = dl_sub
+        else:
+            src_path = Path(video_path).resolve()
+            safe_stem = src_path.stem
+            display_name = src_path.name
+            target_dir = (
+                Path(output_dir).resolve()
+                if output_dir is not None
+                else src_path.parent / f"{safe_stem}_tokencut"
+            )
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Probe source media
+        _emit(progress_cb, "probe", 0.0, f"Probing {display_name}")
+        info: VideoInfo = probe_video(src_path)
+        _emit(progress_cb, "probe", 1.0, f"Probed {info.width}x{info.height}, {info.duration_sec:.1f}s")
+
+        # 2. Transcribe audio or load subtitles
+        def _transcribe_cb(frac: float, msg: str) -> None:
+            _emit(progress_cb, "transcribe", frac, msg)
+
+        transcript: Transcript = transcribe_audio(
+            video_path=src_path,
+            config=effective_cfg,
+            has_audio=info.has_audio,
+            progress_cb=_transcribe_cb,
+        )
+        if transcript.source == "none":
+            _emit(progress_cb, "transcribe", 1.0, "Skipped audio transcription")
+
+        cue_timestamps = transcript.extract_visual_cue_timestamps() if effective_cfg.speech_cues else []
+
+        # 3. Sample deduplicated keyframes
+        def _sample_cb(frac: float, msg: str) -> None:
+            _emit(progress_cb, "sample", frac, msg)
+
+        keyframes = sample_keyframes(
+            video_path=src_path,
+            info=info,
+            config=effective_cfg,
+            cue_timestamps=cue_timestamps,
+            progress_cb=_sample_cb,
+        )
+
+        # 4. Compose contact-sheet grids (keep on disk for bundle/both/all; temp for standalone pdf/mp4)
+        keep_grids = effective_cfg.mode in (OutputMode.BUNDLE, OutputMode.BOTH, OutputMode.ALL)
+        if keep_grids:
+            grids_parent = target_dir
+        else:
+            grid_temp_dir = Path(tempfile.mkdtemp(prefix="tokencut_grids_"))
+            grids_parent = grid_temp_dir
+
+        _emit(progress_cb, "compose", 0.2, f"Rendering contact-sheet grids ({len(keyframes)} frames)")
+        grids: list[GridArtifact] = compose_grids(
+            keyframes=keyframes,
+            output_dir=grids_parent,
+            config=effective_cfg,
+        )
+
+        # 5. Optional 1 FPS MP4
+        mp4_path: Path | None = None
+        if effective_cfg.mode in (OutputMode.MP4, OutputMode.BOTH, OutputMode.ALL):
+            _emit(progress_cb, "compose", 0.5, "Encoding 1-FPS AI MP4")
+            mp4_out = target_dir / f"{safe_stem}_tokencut.mp4"
+            mp4_path = compose_ai_mp4(grids=grids, output_mp4=mp4_out)
+
+        # 6. Token stats
+        _emit(progress_cb, "compose", 0.72, "Calculating token savings")
+        compact_text = transcript.to_compact_text()
+        stats = calculate_token_stats(
+            info=info,
+            grid_dimensions=[(g.width, g.height) for g in grids],
+            transcript_text=compact_text,
+        )
+
+        # 7. Optional single-file AI PDF
+        pdf_path: Path | None = None
+        if effective_cfg.mode in (OutputMode.PDF, OutputMode.ALL):
+            _emit(progress_cb, "compose", 0.85, "Building single-file AI PDF")
+            pdf_out = target_dir / f"{safe_stem}_tokencut.pdf"
+            pdf_path = compose_ai_pdf(
+                output_pdf=pdf_out,
+                info=info,
+                keyframes=keyframes,
+                grids=grids,
+                transcript=transcript,
+                stats=stats,
+                config=effective_cfg,
+            )
+
+        # 8. Bundle documents & manifest
+        _emit(progress_cb, "compose", 0.94, "Writing manifest and documents")
+        transcript_path, prompt_path, manifest_path = write_bundle_docs(
+            output_dir=target_dir,
+            info=info,
+            keyframes=keyframes,
+            grids=grids,
+            transcript=transcript,
+            stats=stats,
+            config=effective_cfg,
+            mp4_path=mp4_path,
+            pdf_path=pdf_path,
+            grids_kept=keep_grids,
+        )
+        _emit(progress_cb, "compose", 1.0, "Done")
+
+        elapsed = round(time.perf_counter() - t0, 2)
+        return CompressionResult(
+            output_dir=target_dir,
+            video_name=display_name,
+            duration_sec=info.duration_sec,
+            has_audio=info.has_audio,
+            keyframes_count=len(keyframes),
+            grids_count=len(grids),
+            grid_paths=[g.path for g in grids] if keep_grids else [],
+            pdf_path=pdf_path,
+            mp4_path=mp4_path,
+            prompt_path=prompt_path,
+            transcript_path=transcript_path,
+            manifest_path=manifest_path,
+            token_stats=stats,
+            elapsed_sec=elapsed,
+        )
+    finally:
+        if remote_temp_dir and remote_temp_dir.exists():
+            shutil.rmtree(remote_temp_dir, ignore_errors=True)
+        if grid_temp_dir and grid_temp_dir.exists():
+            shutil.rmtree(grid_temp_dir, ignore_errors=True)
