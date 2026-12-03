@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tokencut"
-version = "0.4.0"
+version = "0.5.0"
 description = "Compress long videos for multimodal LLMs by 10-30x in token usage without losing comprehension."
 readme = "README.md"
 license = "MIT"
@@ -52,12 +52,16 @@ whisper = ["faster-whisper>=1.1.0"]
 mcp = ["mcp>=1.2.0"]
 youtube = ["yt-dlp>=2025.1.1"]
 ocr = ["rapidocr>=2.0.0"]
+ui = ["starlette>=0.38.0", "uvicorn>=0.30.0", "python-multipart>=0.0.9"]
 dev = ["pytest>=8.0.0", "ruff>=0.8.0"]
 all = [
     "faster-whisper>=1.1.0",
     "mcp>=1.2.0",
     "yt-dlp>=2025.1.1",
     "rapidocr>=2.0.0",
+    "starlette>=0.38.0",
+    "uvicorn>=0.30.0",
+    "python-multipart>=0.0.9",
 ]
 
 [project.scripts]

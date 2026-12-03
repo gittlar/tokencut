@@ -11,6 +11,8 @@ from rich.panel import Panel
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
+from tokencut.ask import AskProvider, ask_video
+from tokencut.cache import clear_cache, compress_video_cached, list_cache_entries
 from tokencut.config import (
     PRESET_DESCRIPTIONS,
     PRESETS,
@@ -31,6 +33,8 @@ app = typer.Typer(
     help="Compress long videos for multimodal LLMs by 10-30x in token usage.",
     no_args_is_help=True,
 )
+cache_app = typer.Typer(help="Inspect or clear the local TokenCut compression cache.")
+app.add_typer(cache_app, name="cache")
 console = Console()
 
 
@@ -175,6 +179,9 @@ def compress(
     keep_download: Annotated[
         bool, typer.Option("--keep-download", help="Keep downloaded remote video inside output directory.")
     ] = False,
+    cache: Annotated[
+        bool, typer.Option("--cache", help="Reuse or populate local compression cache (when -o is omitted).")
+    ] = False,
 ) -> None:
     """Compress a long video or URL into an LLM-ready bundle, PDF, and/or 1-FPS MP4."""
     remote = is_url(source)
@@ -247,12 +254,21 @@ def compress(
             progress.update(task_id, completed=overall, description=message)
 
         try:
-            result = compress_video(
-                video_path=source if remote else Path(source),
-                output_dir=output_dir,
-                config=cfg,
-                progress_cb=_on_progress,
-            )
+            src_arg = source if remote else Path(source)
+            if cache and output_dir is None:
+                result, _ = compress_video_cached(
+                    video_path=src_arg,
+                    config=cfg,
+                    use_cache=True,
+                    progress_cb=_on_progress,
+                )
+            else:
+                result = compress_video(
+                    video_path=src_arg,
+                    output_dir=output_dir,
+                    config=cfg,
+                    progress_cb=_on_progress,
+                )
         except Exception as exc:
             console.print(f"\n[red]Compression failed:[/red] {exc}")
             raise typer.Exit(code=1) from exc
@@ -442,6 +458,156 @@ def presets() -> None:
         )
 
     console.print(table)
+
+
+@app.command()
+def ask(
+    source: Annotated[str, typer.Argument(help="Local video file path or remote URL (e.g. YouTube).")],
+    question: Annotated[str, typer.Argument(help="Question to ask about the video.")],
+    provider: Annotated[
+        AskProvider, typer.Option("--provider", help="LLM provider: auto, gemini, claude, or openai.")
+    ] = AskProvider.AUTO,
+    model: Annotated[str | None, typer.Option("--model", help="Override model name for the provider.")] = None,
+    preset: Annotated[PresetName, typer.Option("--preset", help="Compression preset.")] = PresetName.BALANCED,
+    token_budget: Annotated[
+        str | None, typer.Option("--token-budget", help="Target token budget, e.g. '150k'.")
+    ] = None,
+    start: Annotated[str | None, typer.Option("--start", help="Start timestamp.")] = None,
+    end: Annotated[str | None, typer.Option("--end", help="End timestamp.")] = None,
+    workers: Annotated[int, typer.Option("--workers", min=0, max=16, help="Parallel sampling workers.")] = 0,
+    subtitles: Annotated[
+        Path | None, typer.Option("--subtitles", exists=True, dir_okay=False, help="Existing .srt or .vtt file.")
+    ] = None,
+    ocr: Annotated[bool, typer.Option("--ocr", help="Extract on-screen text via RapidOCR.")] = False,
+    ocr_enhance: Annotated[
+        bool | None, typer.Option("--ocr-enhance/--no-ocr-enhance", help="Grayscale contrast sharpening.")
+    ] = None,
+    no_audio: Annotated[bool, typer.Option("--no-audio", help="Skip audio transcription.")] = False,
+    no_cache: Annotated[bool, typer.Option("--no-cache", help="Bypass local compression cache.")] = False,
+) -> None:
+    """Ask a question about a long video or URL (compresses once, reuses local cache)."""
+    remote = is_url(source)
+    if not remote and not Path(source).is_file():
+        console.print(f"[red]Error:[/red] Video file not found: {source}")
+        raise typer.Exit(code=2)
+
+    try:
+        parsed_start = parse_timestamp(start) if start is not None else None
+        parsed_end = parse_timestamp(end) if end is not None else None
+        parsed_budget = parse_token_budget(token_budget) if token_budget is not None else None
+        target_map = {
+            AskProvider.CLAUDE: TargetModel.CLAUDE,
+            AskProvider.OPENAI: TargetModel.OPENAI,
+        }
+        cfg = CompressionConfig.from_preset(
+            preset=preset,
+            mode=OutputMode.BUNDLE,
+            token_budget=parsed_budget,
+            target_model=target_map.get(provider, TargetModel.GEMINI),
+            start_sec=parsed_start,
+            end_sec=parsed_end,
+            workers=workers,
+            subtitles_path=subtitles,
+            extract_ocr=ocr,
+            ocr_enhance=ocr_enhance,
+            transcribe=not no_audio,
+        )
+    except Exception as exc:
+        console.print(f"[red]Configuration error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    with Progress(
+        SpinnerColumn(spinner_name="line"),
+        TextColumn("[bold cyan]{task.description}"),
+        BarColumn(bar_width=24),
+        TextColumn("{task.percentage:>3.0f}%"),
+        TimeElapsedColumn(),
+        console=console,
+    ) as progress:
+        task_id = progress.add_task("Preparing...", total=100)
+        weights = {
+            "download": (0, 20),
+            "probe": (20, 25),
+            "transcribe": (25, 45),
+            "sample": (45, 70),
+            "ocr": (70, 80),
+            "compose": (80, 90),
+            "ask": (90, 100),
+        }
+
+        def _cb(stage: str, frac: float, msg: str) -> None:
+            s0, s1 = weights.get(stage, (0, 100))
+            progress.update(task_id, completed=s0 + (s1 - s0) * max(0.0, min(1.0, frac)), description=msg)
+
+        try:
+            resp = ask_video(
+                source=source if remote else Path(source),
+                question=question,
+                provider=provider,
+                model=model,
+                config=cfg,
+                use_cache=not no_cache,
+                progress_cb=_cb,
+            )
+        except Exception as exc:
+            console.print(f"\n[red]Ask failed:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+    cache_label = "HIT" if resp.cache_hit else "MISS"
+    tok_info = ""
+    if resp.prompt_tokens is not None:
+        tok_info = f" | Prompt: {resp.prompt_tokens:,} tok"
+        if resp.output_tokens is not None:
+            tok_info += f", Output: {resp.output_tokens:,} tok"
+    subtitle = f"Cache: {cache_label} | Provider: {resp.provider} ({resp.model}){tok_info}"
+    console.print()
+    console.print(Panel(resp.answer or "[Empty response]", title="TokenCut Answer", subtitle=subtitle, border_style="green"))
+
+
+@app.command()
+def ui(
+    host: Annotated[str, typer.Option("--host", help="Bind host address.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", min=1, max=65535, help="Port to listen on.")] = 8765,
+    no_browser: Annotated[bool, typer.Option("--no-browser", help="Do not automatically open browser.")] = False,
+) -> None:
+    """Launch the local TokenCut Studio Web UI in your browser."""
+    from tokencut.web import run_web_ui
+
+    console.print(f"[cyan]Starting TokenCut Studio at[/cyan] http://{host}:{port}")
+    run_web_ui(host=host, port=port, open_browser=not no_browser)
+
+
+@cache_app.command("list")
+def cache_list() -> None:
+    """List cached compressed video bundles."""
+    entries = list_cache_entries()
+    if not entries:
+        console.print("[yellow]Cache is empty.[/yellow]")
+        return
+
+    table = Table(title="TokenCut Local Cache", header_style="bold cyan")
+    table.add_column("Key", style="bold green", no_wrap=True)
+    table.add_column("Video")
+    table.add_column("Duration", justify="right", no_wrap=True)
+    table.add_column("Frames/Grids", justify="right", no_wrap=True)
+    table.add_column("Size", justify="right", no_wrap=True)
+
+    for e in entries:
+        table.add_row(
+            e["key"],
+            e["video_name"],
+            format_timestamp(e["duration_sec"]),
+            f"{e['keyframes_count']} / {e['grids_count']}",
+            f"{e['size_mb']:.2f} MB",
+        )
+    console.print(table)
+
+
+@cache_app.command("clear")
+def cache_clear() -> None:
+    """Delete all entries from the local TokenCut cache."""
+    count = clear_cache()
+    console.print(f"[green]Cleared {count} cached bundle(s).[/green]")
 
 
 @app.command()

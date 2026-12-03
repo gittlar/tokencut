@@ -107,7 +107,22 @@ tokencut frame screencast.mp4 00:42:15 --crop 0.5,0.5,0.5,0.5 --ocr-enhance
 tokencut zoom screencast.mp4 00:42:10 00:42:30 --max-frames 8 --grid 2x2
 ```
 
-### 8. Suppress corner webcam motion, use `.srt`/`.vtt`, or skip audio
+### 8. Ask questions directly from the terminal (`tokencut ask` + local cache)
+Compresses once, caches locally, and answers follow-up questions across Gemini, Claude, or OpenAI:
+```bash
+export GEMINI_API_KEY="your-key"
+tokencut ask "https://youtu.be/VIDEO_ID" "Summarize the main architecture decisions with timestamps"
+tokencut cache list
+tokencut cache clear
+```
+
+### 9. Launch the local Browser Web UI (`tokencut ui`)
+```bash
+tokencut ui
+```
+*(Opens **TokenCut Studio** at `http://127.0.0.1:8765` with drag-and-drop upload, YouTube URL estimation, live progress, grid lightbox, and 1-click PDF/MP4/ZIP downloads.)*
+
+### 10. Suppress corner webcam motion, use `.srt`/`.vtt`, or skip audio
 ```bash
 tokencut compress stream.mp4 --ignore-webcam
 tokencut compress talk.mp4 --subtitles talk.srt --max-frames 36
@@ -199,6 +214,9 @@ Example MCP client configuration:
 - `src/tokencut/sampler.py` — Parallel chunked streaming sampler with global MAD, 4×4 max-patch change, corner webcam EMA suppression, and 64-bit dHash deduplication.
 - `src/tokencut/composer.py` — Timestamped contact-sheet rendering, single-file Unicode AI PDF generation (`fpdf2`), 1-FPS H.264 MP4 muxing, `prompt.md`, and `manifest.json`.
 - `src/tokencut/tokens.py` — 2026 token and cost estimators + strict `--token-budget` solver for Gemini, Claude, and OpenAI.
+- `src/tokencut/cache.py` — Deterministic SHA-256 local compression cache.
+- `src/tokencut/ask.py` — Zero-SDK multimodal Q&A client (`tokencut ask`) for Gemini, Claude, and OpenAI.
+- `src/tokencut/web.py` — Local Starlette + Uvicorn browser Web UI (`tokencut ui`).
 - `src/tokencut/pipeline.py` — End-to-end orchestration.
 - `src/tokencut/cli.py` — Typer + Rich CLI.
 - `src/tokencut/mcp_server.py` — Model Context Protocol (MCP) server.
