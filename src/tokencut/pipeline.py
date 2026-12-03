@@ -18,10 +18,10 @@ from tokencut.composer import (
     write_bundle_docs,
 )
 from tokencut.config import CompressionConfig, OutputMode
-from tokencut.media import VideoInfo, probe_video
+from tokencut.media import Chapter, VideoInfo, probe_video
 from tokencut.remote import download_remote_video, is_url, sanitize_filename
 from tokencut.sampler import sample_keyframes
-from tokencut.tokens import TokenStats, calculate_token_stats
+from tokencut.tokens import TokenStats, calculate_token_stats, estimate_text_tokens, solve_frame_budget
 from tokencut.transcriber import Transcript, transcribe_audio
 
 ProgressCallback = Callable[[str, float, str], None]
@@ -44,6 +44,10 @@ class CompressionResult(BaseModel):
     manifest_path: Path
     token_stats: TokenStats
     elapsed_sec: float
+    chapters_count: int = 0
+    effective_max_frames: int | None = None
+    start_sec: float | None = None
+    end_sec: float | None = None
 
 
 def _emit(progress_cb: ProgressCallback | None, stage: str, frac: float, message: str) -> None:
@@ -64,14 +68,12 @@ def compress_video(
 
     remote_temp_dir: Path | None = None
     grid_temp_dir: Path | None = None
+    remote_chapters: tuple[Chapter, ...] = ()
 
     try:
         if is_url(video_path):
             url = str(video_path).strip()
-            if output_dir is not None:
-                target_dir = Path(output_dir).resolve()
-            else:
-                target_dir = None
+            target_dir = Path(output_dir).resolve() if output_dir is not None else None
 
             if cfg.keep_download and target_dir is not None:
                 dl_dir = target_dir / "_source"
@@ -89,6 +91,7 @@ def compress_video(
                 fetch_subtitles=(cfg.transcribe and cfg.subtitles_path is None and not cfg.force_whisper),
                 progress_cb=_download_cb,
             )
+            remote_chapters = dl.chapters
             src_path = dl.video_path
             safe_stem = sanitize_filename(dl.title, fallback=dl.video_id)
             display_name = f"{safe_stem}{src_path.suffix}"
@@ -128,7 +131,28 @@ def compress_video(
         # 1. Probe source media
         _emit(progress_cb, "probe", 0.0, f"Probing {display_name}")
         info: VideoInfo = probe_video(src_path)
-        _emit(progress_cb, "probe", 1.0, f"Probed {info.width}x{info.height}, {info.duration_sec:.1f}s")
+        all_chapters = remote_chapters if remote_chapters else info.chapters
+
+        win_start = max(0.0, effective_cfg.start_sec or 0.0)
+        win_end = min(info.duration_sec, effective_cfg.end_sec) if effective_cfg.end_sec is not None else info.duration_sec
+        win_end = max(win_start, win_end)
+        sliced_duration = max(0.1, win_end - win_start) if info.duration_sec > 0 else 0.0
+
+        active_chapters = tuple(
+            ch for ch in all_chapters if ch.end >= win_start and ch.start <= win_end
+        )
+        effective_info = VideoInfo(
+            path=info.path,
+            duration_sec=sliced_duration,
+            fps=info.fps,
+            width=info.width,
+            height=info.height,
+            frame_count=int(round(sliced_duration * info.fps)),
+            has_audio=info.has_audio,
+            file_size_bytes=info.file_size_bytes,
+            chapters=active_chapters,
+        )
+        _emit(progress_cb, "probe", 1.0, f"Probed {info.width}x{info.height}, {sliced_duration:.1f}s")
 
         # 2. Transcribe audio or load subtitles
         def _transcribe_cb(frac: float, msg: str) -> None:
@@ -143,9 +167,33 @@ def compress_video(
         if transcript.source == "none":
             _emit(progress_cb, "transcribe", 1.0, "Skipped audio transcription")
 
-        cue_timestamps = transcript.extract_visual_cue_timestamps() if effective_cfg.speech_cues else []
+        compact_text = transcript.to_compact_text()
 
-        # 3. Sample deduplicated keyframes
+        # 2.5 Solve strict token budget if requested
+        if effective_cfg.token_budget is not None:
+            transcript_tokens = estimate_text_tokens(compact_text)
+            aspect = (info.height / info.width) if info.width > 0 else (9.0 / 16.0)
+            budget_frames, adjusted_tw = solve_frame_budget(
+                token_budget=effective_cfg.token_budget,
+                target_model=effective_cfg.target_model,
+                transcript_tokens=transcript_tokens,
+                grid_layout=effective_cfg.grid_layout,
+                tile_width=effective_cfg.tile_width,
+                aspect_ratio=aspect,
+            )
+            effective_cfg.tile_width = adjusted_tw
+            effective_cfg.max_frames = (
+                min(effective_cfg.max_frames, budget_frames)
+                if effective_cfg.max_frames is not None
+                else budget_frames
+            )
+
+        cue_timestamps = transcript.extract_visual_cue_timestamps() if effective_cfg.speech_cues else []
+        chapter_timestamps = [
+            max(win_start, ch.start) for ch in active_chapters if ch.start <= win_end
+        ]
+
+        # 3. Sample deduplicated keyframes (using full `info` so timestamps remain in original clock)
         def _sample_cb(frac: float, msg: str) -> None:
             _emit(progress_cb, "sample", frac, msg)
 
@@ -154,6 +202,7 @@ def compress_video(
             info=info,
             config=effective_cfg,
             cue_timestamps=cue_timestamps,
+            chapter_timestamps=chapter_timestamps,
             progress_cb=_sample_cb,
         )
 
@@ -179,11 +228,10 @@ def compress_video(
             mp4_out = target_dir / f"{safe_stem}_tokencut.mp4"
             mp4_path = compose_ai_mp4(grids=grids, output_mp4=mp4_out)
 
-        # 6. Token stats
+        # 6. Token stats (computed against sliced duration)
         _emit(progress_cb, "compose", 0.72, "Calculating token savings")
-        compact_text = transcript.to_compact_text()
         stats = calculate_token_stats(
-            info=info,
+            info=effective_info,
             grid_dimensions=[(g.width, g.height) for g in grids],
             transcript_text=compact_text,
         )
@@ -195,19 +243,20 @@ def compress_video(
             pdf_out = target_dir / f"{safe_stem}_tokencut.pdf"
             pdf_path = compose_ai_pdf(
                 output_pdf=pdf_out,
-                info=info,
+                info=effective_info,
                 keyframes=keyframes,
                 grids=grids,
                 transcript=transcript,
                 stats=stats,
                 config=effective_cfg,
+                chapters=active_chapters,
             )
 
         # 8. Bundle documents & manifest
         _emit(progress_cb, "compose", 0.94, "Writing manifest and documents")
         transcript_path, prompt_path, manifest_path = write_bundle_docs(
             output_dir=target_dir,
-            info=info,
+            info=effective_info,
             keyframes=keyframes,
             grids=grids,
             transcript=transcript,
@@ -216,6 +265,7 @@ def compress_video(
             mp4_path=mp4_path,
             pdf_path=pdf_path,
             grids_kept=keep_grids,
+            chapters=active_chapters,
         )
         _emit(progress_cb, "compose", 1.0, "Done")
 
@@ -223,7 +273,7 @@ def compress_video(
         return CompressionResult(
             output_dir=target_dir,
             video_name=display_name,
-            duration_sec=info.duration_sec,
+            duration_sec=effective_info.duration_sec,
             has_audio=info.has_audio,
             keyframes_count=len(keyframes),
             grids_count=len(grids),
@@ -235,6 +285,10 @@ def compress_video(
             manifest_path=manifest_path,
             token_stats=stats,
             elapsed_sec=elapsed,
+            chapters_count=len(active_chapters),
+            effective_max_frames=effective_cfg.max_frames,
+            start_sec=effective_cfg.start_sec,
+            end_sec=effective_cfg.end_sec,
         )
     finally:
         if remote_temp_dir and remote_temp_dir.exists():

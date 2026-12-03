@@ -7,6 +7,7 @@ import json
 import math
 import subprocess
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from fpdf import FPDF
 from PIL import Image, ImageDraw, ImageFont
 
 from tokencut.config import CompressionConfig
-from tokencut.media import VideoInfo, format_timestamp, get_ffmpeg_binary
+from tokencut.media import Chapter, VideoInfo, format_timestamp, get_ffmpeg_binary
 from tokencut.sampler import Keyframe
 from tokencut.tokens import TokenStats
 from tokencut.transcriber import Transcript, TranscriptSegment
@@ -264,6 +265,14 @@ def _format_segment_window(segments: list[TranscriptSegment], start_ts: float, e
     return Transcript(segments=window_segs).to_compact_text(merge_window_sec=15.0)
 
 
+def _chapter_for_timestamp(chapters: Sequence[Chapter], ts: float) -> str | None:
+    """Return the chapter title containing `ts`, if any."""
+    for ch in chapters:
+        if ch.start <= ts <= ch.end:
+            return ch.title
+    return None
+
+
 def compose_ai_pdf(
     output_pdf: Path,
     info: VideoInfo,
@@ -272,6 +281,7 @@ def compose_ai_pdf(
     transcript: Transcript,
     stats: TokenStats,
     config: CompressionConfig,
+    chapters: Sequence[Chapter] = (),
 ) -> Path:
     """Create a single-file AI-ready PDF combining contact sheets and time-aligned transcript."""
     if not grids:
@@ -288,7 +298,7 @@ def compose_ai_pdf(
     layout = config.grid_layout
     usable_w = pdf.w - 24.0  # 186mm on A4
 
-    # Page 1: Overview, reading instructions, and grid index
+    # Page 1: Overview, reading instructions, chapters, and grid index
     pdf.add_page()
     pdf.set_font(font_name, "B", 16)
     pdf.cell(0, 9, _pdf_safe_text("TokenCut Compressed Video Document", is_unicode), new_x="LMARGIN", new_y="NEXT")
@@ -318,7 +328,16 @@ def compose_ai_pdf(
         "top-to-bottom. Each tile displays a #N HH:MM:SS timestamp badge from the original video."
     )
     pdf.multi_cell(usable_w, 5, _pdf_safe_text(instructions, is_unicode))
-    pdf.ln(4)
+    pdf.ln(3)
+
+    if chapters:
+        pdf.set_font(font_name, "B", 11)
+        pdf.cell(0, 7, _pdf_safe_text("Chapters", is_unicode), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font(font_name, "", 9.5)
+        for ch in chapters:
+            ch_line = f"{format_timestamp(ch.start)} - {format_timestamp(ch.end)}  {ch.title}"
+            pdf.cell(0, 5.2, _pdf_safe_text(ch_line, is_unicode), new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(3)
 
     pdf.set_font(font_name, "B", 11)
     pdf.cell(0, 7, _pdf_safe_text("Grid Index", is_unicode), new_x="LMARGIN", new_y="NEXT")
@@ -349,6 +368,10 @@ def compose_ai_pdf(
             f"{format_timestamp(g.start_ts)} -> {format_timestamp(g.end_ts)}  "
             f"(frames #{start_num} - #{end_num})"
         )
+        chap_title = _chapter_for_timestamp(chapters, g.start_ts)
+        if chap_title:
+            short_title = chap_title if len(chap_title) <= 45 else f"{chap_title[:42]}..."
+            header = f"{header}  |  {short_title}"
         pdf.set_font(font_name, "B", 11)
         pdf.cell(0, 7, _pdf_safe_text(header, is_unicode), new_x="LMARGIN", new_y="NEXT")
         pdf.ln(2)
@@ -389,6 +412,7 @@ def write_bundle_docs(
     mp4_path: Path | None = None,
     pdf_path: Path | None = None,
     grids_kept: bool = True,
+    chapters: Sequence[Chapter] = (),
 ) -> tuple[Path | None, Path | None, Path]:
     """Write `transcript.txt`, `prompt.md`, and `manifest.json` in `output_dir`."""
     output_dir = Path(output_dir)
@@ -413,7 +437,7 @@ def write_bundle_docs(
             "# TokenCut Compressed Video Context",
             "",
             f"- **Source video**: `{info.path.name}`",
-            f"- **Original duration**: `{format_timestamp(info.duration_sec)}` ({info.duration_sec:.1f}s)",
+            f"- **Duration**: `{format_timestamp(info.duration_sec)}` ({info.duration_sec:.1f}s)",
             f"- **Preset**: `{config.preset.value}` | **Grid layout**: `{layout.cols}x{layout.rows}`",
             f"- **Keyframes selected**: `{len(keyframes)}` across `{len(grids)}` contact-sheet grid(s)",
             f"- **Token compression (Gemini standard)**: `{stats.original_video_tokens_standard:,}` -> `{stats.compressed_total_gemini:,}` tokens (`{stats.compression_ratio_standard}x`, `{stats.savings_percent_standard}%` saved)",
@@ -423,10 +447,28 @@ def write_bundle_docs(
             "Read frames **left-to-right, top-to-bottom**. Each tile has a `#N HH:MM:SS` badge showing its exact timestamp in the original video.",
             "Cross-reference visual changes with the timestamped speech transcript below.",
             "",
-            "## Grid Index",
-            "| Grid File | Frame Range | Timestamp Span |",
-            "| --- | --- | --- |",
         ]
+        if chapters:
+            lines.extend(
+                [
+                    "## Chapters",
+                    "| Start | End | Title |",
+                    "| --- | --- | --- |",
+                ]
+            )
+            for ch in chapters:
+                lines.append(
+                    f"| `{format_timestamp(ch.start)}` | `{format_timestamp(ch.end)}` | {ch.title} |"
+                )
+            lines.append("")
+
+        lines.extend(
+            [
+                "## Grid Index",
+                "| Grid File | Frame Range | Timestamp Span |",
+                "| --- | --- | --- |",
+            ]
+        )
         frame_cursor = 1
         for g in grids:
             start_num = frame_cursor
@@ -460,6 +502,19 @@ def write_bundle_docs(
             "has_audio": info.has_audio,
             "file_size_bytes": info.file_size_bytes,
         },
+        "time_range": {
+            "start_sec": config.start_sec,
+            "end_sec": config.end_sec,
+        },
+        "chapters": [
+            {
+                "start": round(ch.start, 3),
+                "end": round(ch.end, 3),
+                "start_hms": format_timestamp(ch.start),
+                "title": ch.title,
+            }
+            for ch in chapters
+        ],
         "config": config.model_dump(mode="json"),
         "outputs": {
             "output_dir": str(output_dir.resolve()),

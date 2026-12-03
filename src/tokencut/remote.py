@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from tokencut.media import VideoInfo, get_ffmpeg_binary
+from tokencut.media import Chapter, VideoInfo, get_ffmpeg_binary
 
 _MEDIA_EXTENSIONS = (".mp4", ".mkv", ".webm", ".mov", ".m4v")
 _SUB_EXTENSIONS = (".vtt", ".srt")
@@ -22,6 +22,7 @@ class RemoteDownload:
     subtitle_path: Path | None
     title: str
     video_id: str
+    chapters: tuple[Chapter, ...] = ()
 
 
 def is_url(source: str | Path) -> bool:
@@ -49,6 +50,27 @@ def _import_yt_dlp() -> Any:
         ) from exc
 
 
+def _extract_chapters(info: dict[str, Any]) -> tuple[Chapter, ...]:
+    """Parse yt-dlp chapter dicts into sorted Chapter objects."""
+    raw = info.get("chapters") or []
+    chapters: list[Chapter] = []
+    for idx, ch in enumerate(raw):
+        if not isinstance(ch, dict):
+            continue
+        start = ch.get("start_time")
+        end = ch.get("end_time")
+        if start is None or end is None:
+            continue
+        start_f = float(start)
+        end_f = float(end)
+        if end_f < start_f:
+            continue
+        title = str(ch.get("title") or f"Chapter {idx + 1}").strip()
+        chapters.append(Chapter(start=start_f, end=end_f, title=title))
+    chapters.sort(key=lambda c: c.start)
+    return tuple(chapters)
+
+
 def probe_remote_video(url: str) -> VideoInfo:
     """Fetch remote video metadata via yt-dlp without downloading the video."""
     yt_dlp = _import_yt_dlp()
@@ -69,6 +91,7 @@ def probe_remote_video(url: str) -> VideoInfo:
     height = int(info.get("height") or 720)
     filesize = int(info.get("filesize") or info.get("filesize_approx") or 0)
     frame_count = int(round(duration * fps)) if duration > 0 else 0
+    chapters = _extract_chapters(info)
 
     return VideoInfo(
         path=Path(f"{safe_title}.mp4"),
@@ -79,6 +102,7 @@ def probe_remote_video(url: str) -> VideoInfo:
         frame_count=frame_count,
         has_audio=True,
         file_size_bytes=filesize,
+        chapters=chapters,
     )
 
 
@@ -182,4 +206,5 @@ def download_remote_video(
         subtitle_path=subtitle_path,
         title=title,
         video_id=video_id,
+        chapters=_extract_chapters(info),
     )

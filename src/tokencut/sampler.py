@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import threading
 from collections import deque
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -116,7 +119,7 @@ def _encode_frame_jpeg(bgr_frame: np.ndarray, tile_width: int, jpeg_quality: int
 
 
 def thin_keyframes(keyframes: list[Keyframe], max_frames: int) -> list[Keyframe]:
-    """Reduce keyframes to at most `max_frames` while keeping first, last, and top scores."""
+    """Reduce keyframes to at most `max_frames` while keeping first, last, chapters, cues, and top scores."""
     if max_frames < 2:
         raise ValueError("max_frames must be at least 2.")
     if len(keyframes) <= max_frames:
@@ -124,10 +127,11 @@ def thin_keyframes(keyframes: list[Keyframe], max_frames: int) -> list[Keyframe]
 
     must_keep = {0, len(keyframes) - 1}
     middle_indices = list(range(1, len(keyframes) - 1))
-    # Prefer speech cues and high visual change scores
+    # Prefer chapter boundaries, then speech cues, then high visual change scores
+    reason_priority = {"chapter": 2, "speech_cue": 1}
     middle_indices.sort(
         key=lambda idx: (
-            keyframes[idx].reason == "speech_cue",
+            reason_priority.get(keyframes[idx].reason, 0),
             keyframes[idx].score,
         ),
         reverse=True,
@@ -145,13 +149,14 @@ def _read_frame_at_timestamp(
 ) -> tuple[bool, np.ndarray | None, int, bool]:
     """Read frame near `target_sec`, falling back to sequential grab if seeking stalls."""
     target_idx = max(0, int(round(target_sec * fps)))
+    should_seek = use_seek or (current_frame_idx == 0 and target_idx > 15)
 
-    if use_seek and target_idx > current_frame_idx + 2:
+    if should_seek and target_idx > current_frame_idx + 2:
         cap.set(cv2.CAP_PROP_POS_MSEC, target_sec * 1000.0)
         ok, frame = cap.read()
         if ok and frame is not None:
             actual_idx = int(cap.get(cv2.CAP_PROP_POS_FRAMES) or (target_idx + 1))
-            return True, frame, max(target_idx + 1, actual_idx), True
+            return True, frame, max(target_idx + 1, actual_idx), use_seek
         # Seek failed -> disable seeking and continue sequentially from current position
         use_seek = False
 
@@ -167,25 +172,29 @@ def _read_frame_at_timestamp(
     return True, frame, current_frame_idx + 1, use_seek
 
 
-def sample_keyframes(
+def _sample_window(
     video_path: Path,
-    info: VideoInfo,
+    fps: float,
+    frame_count: int,
+    window_start: float,
+    window_end: float,
     config: CompressionConfig,
-    cue_timestamps: list[float] | None = None,
-    progress_cb: Callable[[float, str], None] | None = None,
+    cues: list[float],
+    chapters: list[float],
+    on_step: Callable[[float, int], None] | None = None,
 ) -> list[Keyframe]:
-    """Stream through a video and extract deduplicated keyframes."""
+    """Sample deduplicated keyframes within `[window_start, window_end]` using its own VideoCapture."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"Failed to open video for sampling: {video_path}")
 
     step = 1.0 / config.sample_fps
-    duration = max(info.duration_sec, 0.0)
-    fps = info.fps if info.fps > 0 else 25.0
-    use_seek = step >= 1.0 and info.frame_count > 300
+    use_seek = step >= 1.0 and frame_count > 300
 
-    cues = sorted(t for t in (cue_timestamps or []) if 0.0 <= t <= duration + step)
+    win_cues = [t for t in cues if (window_start - step) <= t <= (window_end + step)]
+    win_chapters = [t for t in chapters if (window_start - step) <= t <= (window_end + step)]
     cue_idx = 0
+    chap_idx = 0
 
     keyframes: list[Keyframe] = []
     recent_hashes: deque[int] = deque(maxlen=config.dedup_window)
@@ -198,9 +207,8 @@ def sample_keyframes(
     current_frame_idx = 0
 
     try:
-        t = 0.0
-        # Ensure we include final frame if duration is positive
-        while t <= duration + 1e-6:
+        t = window_start
+        while t <= window_end + 1e-6:
             ok, frame, current_frame_idx, use_seek = _read_frame_at_timestamp(
                 cap=cap,
                 target_sec=t,
@@ -225,16 +233,21 @@ def sample_keyframes(
                     if patch_ema[r, c] > 0.035 and patch_ema[r, c] > 3.0 * max(median_ema, 0.004):
                         patch_weights[r, c] = 0.10
 
-            # Advance any cues that are already far behind `t`
-            while cue_idx < len(cues) and cues[cue_idx] < t - step:
+            while cue_idx < len(win_cues) and win_cues[cue_idx] < t - step:
                 cue_idx += 1
-            hit_cue = cue_idx < len(cues) and abs(cues[cue_idx] - t) <= step
+            hit_cue = cue_idx < len(win_cues) and abs(win_cues[cue_idx] - t) <= step
+
+            while chap_idx < len(win_chapters) and win_chapters[chap_idx] < t - step:
+                chap_idx += 1
+            hit_chap = chap_idx < len(win_chapters) and abs(win_chapters[chap_idx] - t) <= step
 
             reason: str | None = None
             score = 0.0
 
             if last_kept_small is None:
-                reason = "start"
+                reason = "chapter" if hit_chap else "start"
+                if hit_chap:
+                    chap_idx += 1
                 score = 1.0
             else:
                 score = compute_visual_change(
@@ -247,7 +260,10 @@ def sample_keyframes(
                 )
                 elapsed = t - last_kept_t
 
-                if hit_cue and elapsed >= (config.min_interval_sec / 2.0):
+                if hit_chap and elapsed >= min(1.0, config.min_interval_sec / 2.0):
+                    reason = "chapter"
+                    chap_idx += 1
+                elif hit_cue and elapsed >= (config.min_interval_sec / 2.0):
                     reason = "speech_cue"
                     cue_idx += 1
                 elif elapsed >= config.min_interval_sec and score >= config.change_threshold:
@@ -266,7 +282,7 @@ def sample_keyframes(
                 jpeg_bytes = _encode_frame_jpeg(frame, config.tile_width, config.jpeg_quality)
                 keyframes.append(
                     Keyframe(
-                        timestamp=min(t, duration) if duration > 0 else t,
+                        timestamp=min(t, window_end) if window_end > 0 else t,
                         score=score,
                         jpeg_bytes=jpeg_bytes,
                         reason=reason,
@@ -278,14 +294,131 @@ def sample_keyframes(
                 last_kept_t = t
                 recent_hashes.append(curr_hash)
 
-            if progress_cb and duration > 0:
-                progress_cb(min(1.0, t / duration), f"Sampling {format_timestamp(t)} ({len(keyframes)} kept)")
+            if on_step is not None:
+                on_step(t, len(keyframes))
 
-            if duration <= 0:
+            if window_end <= window_start:
                 break
             t += step
     finally:
         cap.release()
+
+    return keyframes
+
+
+def _merge_chunk_keyframes(chunks: list[list[Keyframe]], min_interval_sec: float) -> list[Keyframe]:
+    """Concatenate ordered chunks and deduplicate seam frames between adjacent chunks."""
+    merged: list[Keyframe] = []
+    for chunk_idx, chunk in enumerate(chunks):
+        if not chunk:
+            continue
+        if chunk_idx > 0 and merged:
+            first_kf = chunk[0]
+            prev_kf = merged[-1]
+            is_anchored = first_kf.reason in ("chapter", "speech_cue")
+            too_close = (first_kf.timestamp - prev_kf.timestamp) < min_interval_sec
+            near_dup = hamming_distance_norm(first_kf.dhash, prev_kf.dhash) < 0.06
+            if not is_anchored and (too_close or near_dup):
+                chunk = chunk[1:]
+        merged.extend(chunk)
+    return merged
+
+
+def sample_keyframes(
+    video_path: Path,
+    info: VideoInfo,
+    config: CompressionConfig,
+    cue_timestamps: list[float] | None = None,
+    chapter_timestamps: list[float] | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+) -> list[Keyframe]:
+    """Stream through a video (optionally across parallel chunks) and extract deduplicated keyframes."""
+    duration = max(info.duration_sec, 0.0)
+    fps = info.fps if info.fps > 0 else 25.0
+    step = 1.0 / config.sample_fps
+
+    window_start = max(0.0, config.start_sec or 0.0)
+    window_end = min(duration, config.end_sec) if config.end_sec is not None else duration
+    window_end = max(window_start, window_end)
+    span = max(0.0, window_end - window_start)
+
+    cues = sorted(t for t in (cue_timestamps or []) if (window_start - step) <= t <= (window_end + step))
+    chapters = sorted(
+        t for t in (chapter_timestamps or []) if (window_start - step) <= t <= (window_end + step)
+    )
+
+    if config.workers == 0:
+        effective_workers = min(4, os.cpu_count() or 1) if span >= 120.0 else 1
+    else:
+        effective_workers = config.workers
+
+    if effective_workers > 1 and span >= 8.0:
+        chunk_len = span / effective_workers
+        ranges: list[tuple[float, float]] = []
+        for idx in range(effective_workers):
+            c_start = window_start + idx * chunk_len
+            c_end = window_end if idx == effective_workers - 1 else (window_start + (idx + 1) * chunk_len - step)
+            if c_end >= c_start:
+                ranges.append((c_start, c_end))
+
+        lock = threading.Lock()
+        total_steps = max(1, int(round(span / step)) + 1)
+        steps_done = 0
+        kept_counts = [0] * len(ranges)
+
+        def _make_cb(worker_idx: int) -> Callable[[float, int], None] | None:
+            if progress_cb is None:
+                return None
+
+            def _cb(t_pos: float, kept: int) -> None:
+                nonlocal steps_done
+                with lock:
+                    steps_done += 1
+                    kept_counts[worker_idx] = kept
+                    frac = min(1.0, steps_done / total_steps)
+                    progress_cb(
+                        frac,
+                        f"Sampling x{len(ranges)} ({format_timestamp(t_pos)}, {sum(kept_counts)} kept)",
+                    )
+
+            return _cb
+
+        with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+            futures = [
+                pool.submit(
+                    _sample_window,
+                    video_path,
+                    fps,
+                    info.frame_count,
+                    c_start,
+                    c_end,
+                    config,
+                    cues,
+                    chapters,
+                    _make_cb(i),
+                )
+                for i, (c_start, c_end) in enumerate(ranges)
+            ]
+            chunks = [f.result() for f in futures]
+
+        keyframes = _merge_chunk_keyframes(chunks, config.min_interval_sec)
+    else:
+        def _single_cb(t_pos: float, kept: int) -> None:
+            if progress_cb and span > 0:
+                frac = min(1.0, (t_pos - window_start) / span)
+                progress_cb(frac, f"Sampling {format_timestamp(t_pos)} ({kept} kept)")
+
+        keyframes = _sample_window(
+            video_path=video_path,
+            fps=fps,
+            frame_count=info.frame_count,
+            window_start=window_start,
+            window_end=window_end,
+            config=config,
+            cues=cues,
+            chapters=chapters,
+            on_step=_single_cb,
+        )
 
     if config.max_frames is not None and len(keyframes) > config.max_frames:
         keyframes = thin_keyframes(keyframes, config.max_frames)

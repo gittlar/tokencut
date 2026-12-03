@@ -9,7 +9,7 @@ from PIL import Image
 
 from tokencut.composer import compose_ai_mp4, compose_ai_pdf, compose_grids, write_bundle_docs
 from tokencut.config import CompressionConfig, OutputMode, PresetName
-from tokencut.media import probe_video
+from tokencut.media import Chapter, probe_video
 from tokencut.sampler import sample_keyframes
 from tokencut.tokens import calculate_token_stats
 from tokencut.transcriber import Transcript, TranscriptSegment, load_subtitles
@@ -106,6 +106,11 @@ def test_compose_ai_pdf_unicode_and_layout(
         transcript_text=transcript.to_compact_text(),
     )
 
+    chapters = (
+        Chapter(0.0, 24.0, "Introduction & Architecture"),
+        Chapter(24.0, 60.0, "Benchmarks & Summary"),
+    )
+
     pdf_out = compose_ai_pdf(
         output_pdf=tmp_path / "lecture_tokencut.pdf",
         info=info,
@@ -114,9 +119,28 @@ def test_compose_ai_pdf_unicode_and_layout(
         transcript=transcript,
         stats=stats,
         config=cfg,
+        chapters=chapters,
     )
     assert pdf_out.is_file()
     raw = pdf_out.read_bytes()
     assert raw.startswith(b"%PDF-")
     assert len(raw) > 10_000
+
+    _, prompt_p, manifest_p = write_bundle_docs(
+        output_dir=tmp_path,
+        info=info,
+        keyframes=keyframes,
+        grids=grids,
+        transcript=transcript,
+        stats=stats,
+        config=CompressionConfig.from_preset(PresetName.LECTURE, mode=OutputMode.ALL),
+        pdf_path=pdf_out,
+        chapters=chapters,
+    )
+    assert prompt_p is not None
+    assert "## Chapters" in prompt_p.read_text(encoding="utf-8")
+    assert "Introduction & Architecture" in prompt_p.read_text(encoding="utf-8")
+    manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    assert len(manifest["chapters"]) == 2
+
 

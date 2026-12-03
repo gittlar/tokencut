@@ -8,7 +8,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class OutputMode(str, Enum):
@@ -19,6 +19,36 @@ class OutputMode(str, Enum):
     MP4 = "mp4"
     BOTH = "both"
     ALL = "all"
+
+
+class TargetModel(str, Enum):
+    """Target multimodal model for token-budget optimization."""
+
+    GEMINI = "gemini"
+    CLAUDE = "claude"
+    OPENAI = "openai"
+
+
+def parse_token_budget(value: str | int) -> int:
+    """Parse a token budget string like '150k', '1.5m', '50000' into an integer >= 500."""
+    if isinstance(value, bool):
+        raise ValueError("Token budget cannot be a boolean.")
+    if isinstance(value, int):
+        budget = value
+    else:
+        text = str(value).strip().lower().replace(",", "").replace("_", "")
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([km])?", text)
+        if not match:
+            raise ValueError(
+                f"Invalid token budget {value!r}; expected e.g. '150k', '1.5m', or '50000'."
+            )
+        num = float(match.group(1))
+        suffix = match.group(2)
+        mult = 1_000 if suffix == "k" else (1_000_000 if suffix == "m" else 1)
+        budget = int(round(num * mult))
+    if budget < 500:
+        raise ValueError(f"Token budget must be at least 500 tokens, got {budget}.")
+    return budget
 
 
 class PresetName(str, Enum):
@@ -148,12 +178,25 @@ class CompressionConfig(BaseModel):
     keep_download: bool = False
     speech_cues: bool = True
     show_timestamps: bool = True
+    start_sec: float | None = Field(default=None, ge=0.0)
+    end_sec: float | None = Field(default=None, gt=0.0)
+    token_budget: int | None = Field(default=None, ge=500)
+    target_model: TargetModel = TargetModel.GEMINI
+    workers: int = Field(default=0, ge=0, le=16)
 
     @field_validator("grid")
     @classmethod
     def _validate_grid(cls, value: str) -> str:
         GridLayout.parse(value)
         return value.strip().lower()
+
+    @model_validator(mode="after")
+    def _validate_time_range(self) -> CompressionConfig:
+        if self.start_sec is not None and self.end_sec is not None and self.end_sec <= self.start_sec:
+            raise ValueError(
+                f"end_sec ({self.end_sec}) must be greater than start_sec ({self.start_sec})."
+            )
+        return self
 
     @property
     def grid_layout(self) -> GridLayout:

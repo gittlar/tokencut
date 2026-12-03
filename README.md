@@ -90,14 +90,27 @@ tokencut compress "https://youtu.be/VIDEO_ID" --preset lecture --mode pdf
 tokencut compress screencast.mp4 --preset coding --mode all
 ```
 
-### 5. Suppress or keep corner webcam motion
+### 5. Enforce a strict token budget & target model
+Let TokenCut calculate the exact frame cap and tile resolution to fit inside your model's context budget:
+```bash
+tokencut compress course_12h.mp4 --token-budget 150k --target claude --mode pdf
+tokencut compress course_12h.mp4 --token-budget 80k --target gemini
+```
+
+### 6. Slice a specific time range & accelerate with parallel workers
+```bash
+tokencut compress livestream_12h.mp4 --start 01:15:00 --end 02:40:00 --workers 4
+```
+*(YouTube and embedded MP4 chapters are also detected automatically, anchored as keyframes, and included in `prompt.md` and the AI PDF.)*
+
+### 7. Suppress or keep corner webcam motion
 Corner webcam motion is suppressed automatically on `balanced`, `lecture`, `coding`, and `podcast` presets. Override anytime:
 ```bash
 tokencut compress stream.mp4 --ignore-webcam
 tokencut compress demo.mp4 --no-ignore-webcam
 ```
 
-### 6. Use existing `.srt` / `.vtt` subtitles or skip audio
+### 8. Use existing `.srt` / `.vtt` subtitles or skip audio
 ```bash
 tokencut compress talk.mp4 --subtitles talk.srt --max-frames 36
 tokencut compress demo.mp4 --no-audio --preset dynamic

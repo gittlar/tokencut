@@ -7,7 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from tokencut.config import CompressionConfig
+from tokencut.config import CompressionConfig, GridLayout, TargetModel
 from tokencut.media import VideoInfo
 
 # Gemini video token rates per second of source video
@@ -131,9 +131,56 @@ def calculate_token_stats(
     )
 
 
+def solve_frame_budget(
+    token_budget: int,
+    target_model: TargetModel,
+    transcript_tokens: int,
+    grid_layout: GridLayout,
+    tile_width: int,
+    aspect_ratio: float,
+) -> tuple[int, int]:
+    """Compute `(max_frames, adjusted_tile_width)` to stay within `token_budget` for `target_model`."""
+    remaining_visual = max(0, token_budget - max(0, transcript_tokens))
+    aspect = aspect_ratio if aspect_ratio > 0 else (9.0 / 16.0)
+
+    def _grid_cost(tw: int) -> int:
+        if target_model == TargetModel.GEMINI:
+            return GEMINI_IMAGE_TOKENS_STANDARD
+        grid_w = grid_layout.cols * tw
+        grid_h = grid_layout.rows * max(2, int(round(tw * aspect)))
+        if target_model == TargetModel.CLAUDE:
+            return estimate_claude_image_tokens(grid_w, grid_h)
+        return estimate_openai_image_tokens(grid_w, grid_h)
+
+    tw = int(tile_width)
+    if target_model in (TargetModel.CLAUDE, TargetModel.OPENAI) and remaining_visual > 0:
+        while _grid_cost(tw) > remaining_visual and tw > 256:
+            tw = max(256, int(tw * 0.75))
+
+    cost_per_grid = max(1, _grid_cost(tw))
+    max_grids = max(1, remaining_visual // cost_per_grid)
+    max_frames = max(2, max_grids * grid_layout.capacity)
+    return max_frames, tw
+
+
 def estimate_dry_run(info: VideoInfo, config: CompressionConfig) -> dict[str, Any]:
-    """Fast pre-compression token estimate based on preset heuristics."""
-    duration = max(info.duration_sec, 0.0)
+    """Fast pre-compression token estimate based on preset heuristics, time range, and token budget."""
+    win_start = max(0.0, config.start_sec or 0.0)
+    win_end = min(info.duration_sec, config.end_sec) if config.end_sec is not None else info.duration_sec
+    duration = max(0.0, win_end - win_start)
+
+    sliced_info = VideoInfo(
+        path=info.path,
+        duration_sec=duration,
+        fps=info.fps,
+        width=info.width,
+        height=info.height,
+        frame_count=int(round(duration * info.fps)),
+        has_audio=info.has_audio,
+        file_size_bytes=info.file_size_bytes,
+        chapters=info.chapters,
+    )
+
     # Heuristic expected kept interval in seconds per preset
     avg_interval_by_preset = {
         "balanced": 20.0,
@@ -144,23 +191,37 @@ def estimate_dry_run(info: VideoInfo, config: CompressionConfig) -> dict[str, An
     }
     avg_interval = avg_interval_by_preset.get(config.preset.value, 20.0)
     est_keyframes = max(1, int(math.ceil(duration / avg_interval)))
-    if config.max_frames is not None:
-        est_keyframes = min(est_keyframes, config.max_frames)
 
     layout = config.grid_layout
-    est_grids = max(1, int(math.ceil(est_keyframes / layout.capacity)))
-
     aspect = (info.height / info.width) if info.width > 0 else (9.0 / 16.0)
-    tile_h = max(2, int(round(config.tile_width * aspect)))
-    grid_w = layout.cols * config.tile_width
-    grid_h = layout.rows * tile_h
+    effective_tile_w = config.tile_width
 
     # Approximate spoken rate ~2.2 words/sec -> ~3.0 tokens/sec if audio present
     est_transcript_tokens = int(round(duration * 3.0)) if (info.has_audio and config.transcribe) else 0
+
+    if config.token_budget is not None:
+        budget_frames, effective_tile_w = solve_frame_budget(
+            token_budget=config.token_budget,
+            target_model=config.target_model,
+            transcript_tokens=est_transcript_tokens,
+            grid_layout=layout,
+            tile_width=effective_tile_w,
+            aspect_ratio=aspect,
+        )
+        est_keyframes = min(est_keyframes, budget_frames)
+
+    if config.max_frames is not None:
+        est_keyframes = min(est_keyframes, config.max_frames)
+
+    est_grids = max(1, int(math.ceil(est_keyframes / layout.capacity)))
+    tile_h = max(2, int(round(effective_tile_w * aspect)))
+    grid_w = layout.cols * effective_tile_w
+    grid_h = layout.rows * tile_h
+
     fake_transcript = "word " * max(0, est_transcript_tokens)
 
     stats = calculate_token_stats(
-        info=info,
+        info=sliced_info,
         grid_dimensions=[(grid_w, grid_h)] * est_grids,
         transcript_text=fake_transcript[: est_transcript_tokens * 4] if est_transcript_tokens else "",
     )
@@ -184,8 +245,10 @@ def estimate_dry_run(info: VideoInfo, config: CompressionConfig) -> dict[str, An
     stats.estimated_cost_compressed_usd = _estimate_gemini_input_cost(stats.compressed_total_gemini)
 
     return {
+        "duration_sec": duration,
         "estimated_keyframes": est_keyframes,
         "estimated_grids": est_grids,
         "grid_dimensions": f"{grid_w}x{grid_h}",
+        "tile_width": effective_tile_w,
         "token_stats": stats,
     }

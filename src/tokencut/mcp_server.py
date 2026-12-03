@@ -6,8 +6,16 @@ import json
 from pathlib import Path
 from typing import Any
 
-from tokencut.config import PRESET_DESCRIPTIONS, PRESETS, CompressionConfig, OutputMode, PresetName
-from tokencut.media import format_timestamp, probe_video
+from tokencut.config import (
+    PRESET_DESCRIPTIONS,
+    PRESETS,
+    CompressionConfig,
+    OutputMode,
+    PresetName,
+    TargetModel,
+    parse_token_budget,
+)
+from tokencut.media import format_timestamp, parse_timestamp, probe_video
 from tokencut.pipeline import compress_video
 from tokencut.remote import is_url, probe_remote_video
 from tokencut.tokens import estimate_dry_run
@@ -32,8 +40,8 @@ def create_mcp_server() -> MCPServer:
     @mcp.tool(
         description=(
             "Compress a long local video or remote URL (e.g. YouTube) into an LLM-ready "
-            "contact-sheet bundle, single-file AI PDF, and/or 1-FPS MP4. Returns output "
-            "file paths and token savings metrics."
+            "contact-sheet bundle, single-file AI PDF, and/or 1-FPS MP4. Supports time "
+            "slicing (start/end), strict token_budget targeting, chapters, and parallel workers."
         )
     )
     def compress_video_for_llm(
@@ -42,16 +50,27 @@ def create_mcp_server() -> MCPServer:
         preset: str = "balanced",
         mode: str = "bundle",
         max_frames: int | None = None,
+        token_budget: str | None = None,
+        target_model: str = "gemini",
+        start: str | None = None,
+        end: str | None = None,
+        workers: int = 0,
         subtitles_path: str | None = None,
         transcribe: bool = True,
         ignore_webcam: bool | None = None,
     ) -> str:
         preset_enum = PresetName(preset.lower())
         mode_enum = OutputMode(mode.lower())
+        target_enum = TargetModel(target_model.lower())
         cfg = CompressionConfig.from_preset(
             preset=preset_enum,
             mode=mode_enum,
             max_frames=max_frames,
+            token_budget=parse_token_budget(token_budget) if token_budget is not None else None,
+            target_model=target_enum,
+            start_sec=parse_timestamp(start) if start is not None else None,
+            end_sec=parse_timestamp(end) if end is not None else None,
+            workers=workers,
             subtitles_path=Path(subtitles_path) if subtitles_path else None,
             transcribe=transcribe,
             ignore_webcam=ignore_webcam,
@@ -67,6 +86,7 @@ def create_mcp_server() -> MCPServer:
             "video_name": result.video_name,
             "duration_sec": round(result.duration_sec, 2),
             "duration_hms": format_timestamp(result.duration_sec),
+            "chapters_count": result.chapters_count,
             "keyframes_count": result.keyframes_count,
             "grids_count": result.grids_count,
             "grid_paths": [str(p) for p in result.grid_paths],
@@ -89,15 +109,27 @@ def create_mcp_server() -> MCPServer:
     def estimate_video_tokens(
         video_path: str,
         preset: str = "balanced",
+        token_budget: str | None = None,
+        target_model: str = "gemini",
+        start: str | None = None,
+        end: str | None = None,
     ) -> str:
         preset_enum = PresetName(preset.lower())
+        target_enum = TargetModel(target_model.lower())
         info = probe_remote_video(video_path) if is_url(video_path) else probe_video(Path(video_path))
-        cfg = CompressionConfig.from_preset(preset=preset_enum)
+        cfg = CompressionConfig.from_preset(
+            preset=preset_enum,
+            token_budget=parse_token_budget(token_budget) if token_budget is not None else None,
+            target_model=target_enum,
+            start_sec=parse_timestamp(start) if start is not None else None,
+            end_sec=parse_timestamp(end) if end is not None else None,
+        )
         est = estimate_dry_run(info, cfg)
         payload = {
             "video_name": info.path.name,
-            "duration_sec": round(info.duration_sec, 2),
-            "duration_hms": format_timestamp(info.duration_sec),
+            "duration_sec": round(est["duration_sec"], 2),
+            "duration_hms": format_timestamp(est["duration_sec"]),
+            "chapters_count": len(info.chapters),
             "resolution": f"{info.width}x{info.height}",
             "fps": round(info.fps, 2),
             "has_audio": info.has_audio,

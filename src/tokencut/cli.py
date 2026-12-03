@@ -11,8 +11,16 @@ from rich.panel import Panel
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
-from tokencut.config import PRESET_DESCRIPTIONS, PRESETS, CompressionConfig, OutputMode, PresetName
-from tokencut.media import format_timestamp, probe_video
+from tokencut.config import (
+    PRESET_DESCRIPTIONS,
+    PRESETS,
+    CompressionConfig,
+    OutputMode,
+    PresetName,
+    TargetModel,
+    parse_token_budget,
+)
+from tokencut.media import format_timestamp, parse_timestamp, probe_video
 from tokencut.pipeline import CompressionResult, compress_video
 from tokencut.remote import is_url, probe_remote_video
 from tokencut.tokens import estimate_dry_run
@@ -68,8 +76,19 @@ def _print_result_report(result: CompressionResult) -> None:
     console.print()
     console.print(table)
 
+    slice_info = ""
+    if result.start_sec is not None or result.end_sec is not None:
+        s_str = format_timestamp(result.start_sec or 0.0)
+        e_str = format_timestamp(result.end_sec) if result.end_sec is not None else "END"
+        slice_info = f" | [bold]Range:[/bold] {s_str} -> {e_str}"
+
+    chap_info = f" | [bold]Chapters:[/bold] {result.chapters_count}" if result.chapters_count > 0 else ""
+
     details = [
-        f"[bold]Duration:[/bold] {format_timestamp(result.duration_sec)} ({result.duration_sec:.1f}s) | [bold]Elapsed:[/bold] {result.elapsed_sec}s",
+        (
+            f"[bold]Duration:[/bold] {format_timestamp(result.duration_sec)} ({result.duration_sec:.1f}s)"
+            f"{slice_info}{chap_info} | [bold]Elapsed:[/bold] {result.elapsed_sec}s"
+        ),
         f"[bold]Keyframes:[/bold] {result.keyframes_count} frames -> {result.grids_count} contact-sheet grid(s)",
         f"[bold]Transcript tokens:[/bold] {s.transcript_tokens:,} | [bold]Grid image tokens (Gemini):[/bold] {s.compressed_image_tokens_gemini:,}",
         f"[bold]Output dir:[/bold] {result.output_dir}",
@@ -102,6 +121,26 @@ def compress(
     max_frames: Annotated[
         int | None, typer.Option("--max-frames", min=2, help="Hard limit on kept keyframes.")
     ] = None,
+    token_budget: Annotated[
+        str | None,
+        typer.Option("--token-budget", help="Target total token budget, e.g. '150k' or '50000'."),
+    ] = None,
+    target: Annotated[
+        TargetModel,
+        typer.Option("--target", help="Target model for --token-budget: gemini, claude, or openai."),
+    ] = TargetModel.GEMINI,
+    start: Annotated[
+        str | None,
+        typer.Option("--start", help="Start timestamp (e.g. 01:15:00, 15m, or seconds)."),
+    ] = None,
+    end: Annotated[
+        str | None,
+        typer.Option("--end", help="End timestamp (e.g. 02:40:00, 45m, or seconds)."),
+    ] = None,
+    workers: Annotated[
+        int,
+        typer.Option("--workers", min=0, max=16, help="Parallel sampling workers (0 = auto)."),
+    ] = 0,
     subtitles: Annotated[
         Path | None, typer.Option("--subtitles", exists=True, dir_okay=False, help="Existing .srt or .vtt file.")
     ] = None,
@@ -133,12 +172,20 @@ def compress(
             raise typer.Exit(code=2)
 
     try:
+        parsed_start = parse_timestamp(start) if start is not None else None
+        parsed_end = parse_timestamp(end) if end is not None else None
+        parsed_budget = parse_token_budget(token_budget) if token_budget is not None else None
         cfg = CompressionConfig.from_preset(
             preset=preset,
             mode=mode,
             grid=grid,
             tile_width=tile_width,
             max_frames=max_frames,
+            token_budget=parsed_budget,
+            target_model=target,
+            start_sec=parsed_start,
+            end_sec=parsed_end,
+            workers=workers,
             subtitles_path=subtitles,
             whisper_model=whisper_model,
             language=language,
@@ -203,9 +250,42 @@ def estimate(
     max_frames: Annotated[
         int | None, typer.Option("--max-frames", min=2, help="Optional max keyframes budget.")
     ] = None,
+    token_budget: Annotated[
+        str | None,
+        typer.Option("--token-budget", help="Target total token budget, e.g. '150k' or '50000'."),
+    ] = None,
+    target: Annotated[
+        TargetModel,
+        typer.Option("--target", help="Target model for --token-budget: gemini, claude, or openai."),
+    ] = TargetModel.GEMINI,
+    start: Annotated[
+        str | None,
+        typer.Option("--start", help="Start timestamp (e.g. 01:15:00, 15m, or seconds)."),
+    ] = None,
+    end: Annotated[
+        str | None,
+        typer.Option("--end", help="End timestamp (e.g. 02:40:00, 45m, or seconds)."),
+    ] = None,
     no_audio: Annotated[bool, typer.Option("--no-audio", help="Estimate without audio transcription.")] = False,
 ) -> None:
     """Estimate original vs compressed token usage without processing the video."""
+    try:
+        parsed_start = parse_timestamp(start) if start is not None else None
+        parsed_end = parse_timestamp(end) if end is not None else None
+        parsed_budget = parse_token_budget(token_budget) if token_budget is not None else None
+        cfg = CompressionConfig.from_preset(
+            preset=preset,
+            max_frames=max_frames,
+            token_budget=parsed_budget,
+            target_model=target,
+            start_sec=parsed_start,
+            end_sec=parsed_end,
+            transcribe=not no_audio,
+        )
+    except Exception as exc:
+        console.print(f"[red]Configuration error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+
     try:
         if is_url(source):
             info = probe_remote_video(source)
@@ -221,16 +301,18 @@ def estimate(
         console.print(f"[red]Probe failed:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
-    cfg = CompressionConfig.from_preset(preset=preset, max_frames=max_frames, transcribe=not no_audio)
     est = estimate_dry_run(info, cfg)
     s = est["token_stats"]
+    est_dur = est["duration_sec"]
 
     table = Table(title=f"Token Estimate ({preset.value}): {info.path.name}", header_style="bold cyan")
     table.add_column("Metric", style="bold")
     table.add_column("Value", justify="right")
 
-    table.add_row("Duration", f"{format_timestamp(info.duration_sec)} ({info.duration_sec:.1f}s)")
+    table.add_row("Duration (active slice)", f"{format_timestamp(est_dur)} ({est_dur:.1f}s)")
     table.add_row("Resolution / FPS", f"{info.width}x{info.height} @ {info.fps:.2f} fps")
+    if info.chapters:
+        table.add_row("Chapters detected", str(len(info.chapters)))
     table.add_row(
         "Estimated Keyframes / Grids",
         f"~{est['estimated_keyframes']} frames -> ~{est['estimated_grids']} grids ({est['grid_dimensions']})",

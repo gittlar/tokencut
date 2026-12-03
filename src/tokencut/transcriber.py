@@ -87,6 +87,18 @@ class Transcript:
                 cues.append(seg.start)
         return cues
 
+    def slice(self, start_sec: float | None, end_sec: float | None) -> Transcript:
+        """Return a new Transcript keeping segments overlapping `[start_sec, end_sec]`."""
+        if start_sec is None and end_sec is None:
+            return self
+        filtered = [
+            seg
+            for seg in self.segments
+            if (start_sec is None or seg.end >= start_sec)
+            and (end_sec is None or seg.start <= end_sec)
+        ]
+        return Transcript(segments=filtered, language=self.language, source=self.source)
+
 
 def _parse_timestamp_parts(hours: str | None, minutes: str, seconds: str, millis: str) -> float:
     h = int(hours) if hours is not None else 0
@@ -168,7 +180,7 @@ def transcribe_audio(
     if config.subtitles_path is not None:
         if progress_cb:
             progress_cb(0.5, f"Loading subtitles from {config.subtitles_path.name}")
-        transcript = load_subtitles(config.subtitles_path)
+        transcript = load_subtitles(config.subtitles_path).slice(config.start_sec, config.end_sec)
         if progress_cb:
             progress_cb(1.0, f"Loaded {len(transcript.segments)} subtitle segments")
         return transcript
@@ -188,7 +200,7 @@ def transcribe_audio(
         wav_path = Path(tmp_dir) / "audio.wav"
         if progress_cb:
             progress_cb(0.1, "Extracting 16kHz audio track")
-        extract_audio_wav(video_path, wav_path)
+        extract_audio_wav(video_path, wav_path, start_sec=config.start_sec, end_sec=config.end_sec)
 
         device, compute_type = _resolve_whisper_device(config.whisper_device)
         if progress_cb:
@@ -209,15 +221,22 @@ def transcribe_audio(
             vad_filter=True,
         )
 
+        offset = float(config.start_sec or 0.0)
         segments: list[TranscriptSegment] = []
         total_dur = max(float(getattr(info, "duration", 0.0) or 0.0), 1.0)
         for seg in segments_iter:
             text = " ".join(seg.text.split())
             if text:
-                segments.append(TranscriptSegment(start=float(seg.start), end=float(seg.end), text=text))
+                segments.append(
+                    TranscriptSegment(
+                        start=float(seg.start) + offset,
+                        end=float(seg.end) + offset,
+                        text=text,
+                    )
+                )
             if progress_cb:
                 frac = min(0.99, 0.25 + 0.75 * (float(seg.end) / total_dur))
-                progress_cb(frac, f"Transcribing ({format_timestamp(float(seg.end))})")
+                progress_cb(frac, f"Transcribing ({format_timestamp(float(seg.end) + offset)})")
 
         if progress_cb:
             progress_cb(1.0, f"Transcribed {len(segments)} segments")

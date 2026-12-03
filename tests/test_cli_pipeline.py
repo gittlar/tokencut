@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from typer.testing import CliRunner
@@ -117,4 +118,44 @@ def test_cli_compress_standalone_pdf(
     assert (out_dir / "manifest.json").is_file()
     assert not (out_dir / "grids").exists()
     assert not (out_dir / "prompt.md").exists()
+
+
+def test_cli_compress_time_range_budget_and_workers(
+    synthetic_lecture_bundle: tuple[Path, Path],
+    tmp_path: Path,
+) -> None:
+    video_path, srt_path = synthetic_lecture_bundle
+    out_dir = tmp_path / "cli_sliced_budget"
+    res = runner.invoke(
+        app,
+        [
+            "compress",
+            str(video_path),
+            "-o",
+            str(out_dir),
+            "--preset",
+            "lecture",
+            "--mode",
+            "all",
+            "--start",
+            "00:00:12",
+            "--end",
+            "00:00:48",
+            "--token-budget",
+            "1500",
+            "--target",
+            "gemini",
+            "--workers",
+            "2",
+            "--subtitles",
+            str(srt_path),
+        ],
+    )
+    assert res.exit_code == 0, res.stdout
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["time_range"]["start_sec"] == 12.0
+    assert manifest["time_range"]["end_sec"] == 48.0
+    assert manifest["token_stats"]["compressed_total_gemini"] <= 1500
+    assert all(12.0 <= kf["timestamp"] <= 48.0 for kf in manifest["keyframes"])
+
 

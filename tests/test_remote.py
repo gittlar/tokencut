@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,10 @@ def test_probe_remote_video_mocked(monkeypatch: Any) -> None:
                 "width": 1920,
                 "height": 1080,
                 "filesize_approx": 150_000_000,
+                "chapters": [
+                    {"start_time": 0, "end_time": 1800, "title": "Part 1"},
+                    {"start_time": 1800, "end_time": 3600, "title": "Part 2"},
+                ],
             }
 
     class FakeModule:
@@ -54,6 +59,8 @@ def test_probe_remote_video_mocked(monkeypatch: Any) -> None:
     assert info.width == 1920
     assert info.path.name.endswith(".mp4")
     assert ":" not in info.path.name
+    assert len(info.chapters) == 2
+    assert info.chapters[1].title == "Part 2"
 
 
 def test_download_remote_video_mocked(
@@ -124,6 +131,10 @@ def test_cli_remote_estimate_and_compress_pdf(
                 "fps": 10,
                 "width": 640,
                 "height": 360,
+                "chapters": [
+                    {"start_time": 0, "end_time": 30, "title": "Intro & Setup"},
+                    {"start_time": 30, "end_time": 60, "title": "Demo & Summary"},
+                ],
             }
 
     class FakeModule:
@@ -153,3 +164,6 @@ def test_cli_remote_estimate_and_compress_pdf(
     assert (out_dir / "Remote_Lecture_tokencut.pdf").is_file()
     assert (out_dir / "manifest.json").is_file()
     assert not (out_dir / "grids").exists()
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest["chapters"]) == 2
+    assert manifest["chapters"][0]["title"] == "Intro & Setup"

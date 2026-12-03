@@ -6,9 +6,10 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from tokencut.config import CompressionConfig, PresetName
-from tokencut.media import probe_video
+from tokencut.media import parse_timestamp, probe_video
 from tokencut.sampler import sample_keyframes
 
 
@@ -109,4 +110,53 @@ def test_sampler_suppresses_corner_webcam_motion(tmp_path: Path) -> None:
 
     assert len(kfs_filtered) < len(kfs_unfiltered)
     assert any(11.0 <= kf.timestamp <= 14.0 for kf in kfs_filtered)
+
+
+def test_parse_timestamp_variants() -> None:
+    assert parse_timestamp("45") == 45.0
+    assert parse_timestamp("02:30") == 150.0
+    assert parse_timestamp("01:15:30") == 4530.0
+    assert parse_timestamp("1h20m30s") == 4830.0
+    assert parse_timestamp("15m") == 900.0
+    with pytest.raises(ValueError):
+        parse_timestamp("-5")
+    with pytest.raises(ValueError):
+        parse_timestamp("not_a_timestamp")
+
+
+def test_sampler_time_range_chapters_and_parallel_workers(
+    synthetic_lecture_bundle: tuple[Path, Path],
+) -> None:
+    video_path, _ = synthetic_lecture_bundle
+    info = probe_video(video_path)
+
+    # Time range [12.0, 36.0] should only return frames inside [12.0, 36.0]
+    cfg_slice = CompressionConfig.from_preset(
+        PresetName.LECTURE,
+        start_sec=12.0,
+        end_sec=36.0,
+    )
+    kfs_slice = sample_keyframes(video_path, info, cfg_slice)
+    assert kfs_slice
+    assert all(12.0 <= kf.timestamp <= 36.0 for kf in kfs_slice)
+
+    # Chapter anchors get reason="chapter" and survive aggressive thinning
+    cfg_chap = CompressionConfig.from_preset(PresetName.LECTURE, max_frames=3)
+    kfs_chap = sample_keyframes(
+        video_path,
+        info,
+        cfg_chap,
+        chapter_timestamps=[24.0],
+    )
+    assert len(kfs_chap) == 3
+    assert any(kf.reason == "chapter" and 22.0 <= kf.timestamp <= 26.0 for kf in kfs_chap)
+
+    # Parallel sampling across 3 workers preserves chronological order and slide coverage
+    cfg_parallel = CompressionConfig.from_preset(PresetName.LECTURE, workers=3)
+    kfs_parallel = sample_keyframes(video_path, info, cfg_parallel)
+    assert [kf.timestamp for kf in kfs_parallel] == sorted(kf.timestamp for kf in kfs_parallel)
+    assert any(11.0 <= kf.timestamp <= 16.0 for kf in kfs_parallel)
+    assert any(23.0 <= kf.timestamp <= 28.0 for kf in kfs_parallel)
+    assert any(47.0 <= kf.timestamp <= 52.0 for kf in kfs_parallel)
+
 
