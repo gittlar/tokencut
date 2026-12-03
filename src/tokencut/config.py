@@ -21,6 +21,10 @@ class OutputMode(str, Enum):
     ALL = "all"
 
 
+class JobCancelledError(RuntimeError):
+    """Raised when a compression job is cancelled by the user."""
+
+
 class TargetModel(str, Enum):
     """Target multimodal model for token-budget optimization."""
 

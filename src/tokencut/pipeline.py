@@ -17,7 +17,7 @@ from tokencut.composer import (
     compose_grids,
     write_bundle_docs,
 )
-from tokencut.config import CompressionConfig, OutputMode
+from tokencut.config import CompressionConfig, JobCancelledError, OutputMode
 from tokencut.media import Chapter, VideoInfo, probe_video
 from tokencut.ocr import OcrEntry, extract_keyframes_ocr, format_ocr_entries
 from tokencut.remote import download_remote_video, is_url, sanitize_filename
@@ -57,14 +57,21 @@ def _emit(progress_cb: ProgressCallback | None, stage: str, frac: float, message
         progress_cb(stage, frac, message)
 
 
+def _check_cancelled(cancel_check: Callable[[], bool] | None) -> None:
+    if cancel_check is not None and cancel_check():
+        raise JobCancelledError("Compression cancelled by user.")
+
+
 def compress_video(
     video_path: Path | str,
     output_dir: Path | None = None,
     config: CompressionConfig | None = None,
     progress_cb: ProgressCallback | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> CompressionResult:
     """Run the full TokenCut compression pipeline on a local video file or remote URL."""
     t0 = time.perf_counter()
+    _check_cancelled(cancel_check)
     cfg = config or CompressionConfig()
     effective_cfg = cfg.model_copy(deep=True)
 
@@ -130,6 +137,7 @@ def compress_video(
             )
 
         target_dir.mkdir(parents=True, exist_ok=True)
+        _check_cancelled(cancel_check)
 
         # 1. Probe source media
         _emit(progress_cb, "probe", 0.0, f"Probing {display_name}")
@@ -156,6 +164,7 @@ def compress_video(
             chapters=active_chapters,
         )
         _emit(progress_cb, "probe", 1.0, f"Probed {info.width}x{info.height}, {sliced_duration:.1f}s")
+        _check_cancelled(cancel_check)
 
         # 2. Transcribe audio or load subtitles
         def _transcribe_cb(frac: float, msg: str) -> None:
@@ -166,9 +175,11 @@ def compress_video(
             config=effective_cfg,
             has_audio=info.has_audio,
             progress_cb=_transcribe_cb,
+            cancel_check=cancel_check,
         )
         if transcript.source == "none":
             _emit(progress_cb, "transcribe", 1.0, "Skipped audio transcription")
+        _check_cancelled(cancel_check)
 
         compact_text = transcript.to_compact_text()
 
@@ -197,6 +208,8 @@ def compress_video(
         ]
 
         # 3. Sample deduplicated keyframes
+        _check_cancelled(cancel_check)
+
         def _sample_cb(frac: float, msg: str) -> None:
             _emit(progress_cb, "sample", frac, msg)
 
@@ -210,6 +223,7 @@ def compress_video(
         )
 
         # 3.5 Optional local OCR extraction over selected keyframes
+        _check_cancelled(cancel_check)
         ocr_entries: list[OcrEntry] = []
         if effective_cfg.extract_ocr:
             def _ocr_cb(frac: float, msg: str) -> None:
@@ -219,6 +233,7 @@ def compress_video(
         ocr_text = format_ocr_entries(ocr_entries)
 
         # 4. Compose contact-sheet grids
+        _check_cancelled(cancel_check)
         keep_grids = effective_cfg.mode in (OutputMode.BUNDLE, OutputMode.BOTH, OutputMode.ALL)
         if keep_grids:
             grids_parent = target_dir

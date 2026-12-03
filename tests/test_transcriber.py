@@ -6,11 +6,15 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 
-from tokencut.config import CompressionConfig
+from tokencut import transcriber
+from tokencut.config import CompressionConfig, JobCancelledError
 from tokencut.transcriber import (
     Transcript,
     TranscriptSegment,
+    _candidate_whisper_configs,
+    _iter_wav_chunks,
     _load_wav_float32,
     load_subtitles,
     transcribe_audio,
@@ -66,24 +70,32 @@ def test_transcribe_passes_numpy_wav_and_cuda_fallback(
 ) -> None:
     import wave
 
+    import ctranslate2
     import faster_whisper
 
     video_path, _ = synthetic_lecture_bundle
 
-    # Test _load_wav_float32 directly
+    # Test _load_wav_float32 and _iter_wav_chunks directly
     wav_path = tmp_path / "test.wav"
+    samples = np.concatenate([np.array([0, 16384, -16384], dtype=np.int16), np.zeros(16000, dtype=np.int16)])
     with wave.open(str(wav_path), "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(16000)
-        wf.writeframes(np.array([0, 16384, -16384], dtype=np.int16).tobytes())
+        wf.writeframes(samples.tobytes())
     arr = _load_wav_float32(wav_path)
     assert arr.dtype == np.float32
     assert arr.ndim == 1
-    assert np.allclose(arr, [0.0, 0.5, -0.5], atol=1e-4)
+    assert np.allclose(arr[:3], [0.0, 0.5, -0.5], atol=1e-4)
+
+    chunks = list(_iter_wav_chunks(wav_path, chunk_sec=0.5))
+    assert len(chunks) >= 2
+    assert chunks[0][0] == 0.0
+    assert chunks[1][0] == pytest.approx(0.5, abs=1e-4)
 
     attempts: list[tuple[str, str]] = []
     seen_audio: list[Any] = []
+    seen_beam_sizes: list[int] = []
 
     class FakeSeg:
         def __init__(self, start: float, end: float, text: str) -> None:
@@ -92,29 +104,102 @@ def test_transcribe_passes_numpy_wav_and_cuda_fallback(
             self.text = text
 
     class FakeInfo:
-        duration = 60.0
+        duration = 10.0
         language = "en"
 
     class FakeWhisperModel:
         def __init__(self, model_size: str, device: str, compute_type: str) -> None:
             attempts.append((device, compute_type))
-            if (device, compute_type) == ("cuda", "float16"):
-                raise RuntimeError("float16 not supported on Pascal")
+            if (device, compute_type) == ("cuda", "int8"):
+                raise RuntimeError("cublas64_12.dll missing")
 
-        def transcribe(self, audio: Any, language: str | None = None, vad_filter: bool = False) -> tuple[list[FakeSeg], FakeInfo]:
+        def transcribe(
+            self,
+            audio: Any,
+            language: str | None = None,
+            vad_filter: bool = False,
+            beam_size: int = 5,
+        ) -> tuple[list[FakeSeg], FakeInfo]:
             seen_audio.append(audio)
+            seen_beam_sizes.append(beam_size)
             return [FakeSeg(1.0, 3.0, "Whisper bypassed PyAV cleanly.")], FakeInfo()
 
+    monkeypatch.setattr(transcriber, "_CUDA_DISABLED_IN_PROCESS", False)
+    monkeypatch.setattr(transcriber, "_cuda_runtime_available", lambda: True)
+    monkeypatch.setattr(ctranslate2, "get_cuda_device_count", lambda: 1)
+    monkeypatch.setattr(ctranslate2, "get_supported_compute_types", lambda dev: {"int8", "float32"})
     monkeypatch.setattr(faster_whisper, "WhisperModel", FakeWhisperModel)
 
-    cfg = CompressionConfig(whisper_device="cuda", start_sec=10.0, end_sec=20.0)
+    cfg = CompressionConfig(whisper_device="auto", start_sec=10.0, end_sec=20.0)
     transcript = transcribe_audio(video_path, cfg, has_audio=True)
 
-    assert attempts == [("cuda", "float16"), ("cuda", "int8")]
+    # Pascal-like supported set excludes float16, fails cuda/int8, falls back to cpu/int8
+    assert attempts == [("cuda", "int8"), ("cpu", "int8")]
     assert len(seen_audio) == 1
     assert isinstance(seen_audio[0], np.ndarray)
     assert seen_audio[0].dtype == np.float32
+    assert seen_beam_sizes == [1]
     assert transcript.source == "whisper"
     assert len(transcript.segments) == 1
     assert transcript.segments[0].start == 11.0  # 1.0 + 10.0 offset
+
+    # Circuit breaker: second call must NOT touch CUDA again in the same process
+    assert transcriber._CUDA_DISABLED_IN_PROCESS is True
+    assert _candidate_whisper_configs("auto") == [("cpu", "int8")]
+    assert _candidate_whisper_configs("cuda") == [("cpu", "int8")]
+
+
+def test_candidate_whisper_configs_skips_cuda_when_runtime_missing(monkeypatch: Any) -> None:
+    import ctranslate2
+
+    monkeypatch.setattr(transcriber, "_CUDA_DISABLED_IN_PROCESS", False)
+    monkeypatch.setattr(ctranslate2, "get_cuda_device_count", lambda: 1)
+    monkeypatch.setattr(transcriber, "_cuda_runtime_available", lambda: False)
+    assert _candidate_whisper_configs("auto") == [("cpu", "int8")]
+    assert _candidate_whisper_configs("cuda") == [("cpu", "int8")]
+
+
+def test_transcribe_chunk_offsets_and_cancel(
+    synthetic_lecture_bundle: tuple[Path, Path],
+    monkeypatch: Any,
+) -> None:
+    import faster_whisper
+
+    video_path, _ = synthetic_lecture_bundle
+
+    class FakeSeg:
+        def __init__(self, start: float, end: float, text: str) -> None:
+            self.start = start
+            self.end = end
+            self.text = text
+
+    class FakeInfo:
+        language = "ru"
+
+    class FakeWhisperModel:
+        def __init__(self, model_size: str, device: str, compute_type: str) -> None:
+            pass
+
+        def transcribe(
+            self,
+            audio: Any,
+            language: str | None = None,
+            vad_filter: bool = False,
+            beam_size: int = 1,
+        ) -> tuple[list[FakeSeg], FakeInfo]:
+            return [FakeSeg(0.5, 1.5, "Chunk text")], FakeInfo()
+
+    monkeypatch.setattr(faster_whisper, "WhisperModel", FakeWhisperModel)
+    monkeypatch.setattr(transcriber, "_WHISPER_CHUNK_SEC", 4.0)
+
+    cfg = CompressionConfig(whisper_device="cpu", start_sec=0.0, end_sec=10.0)
+    transcript = transcribe_audio(video_path, cfg, has_audio=True)
+    # 10s divided into 4s chunks -> 3 chunks (0s, 4s, 8s)
+    assert len(transcript.segments) == 3
+    assert transcript.segments[0].start == pytest.approx(0.5, abs=0.05)
+    assert transcript.segments[1].start == pytest.approx(4.5, abs=0.05)
+    assert transcript.segments[2].start == pytest.approx(8.5, abs=0.05)
+
+    with pytest.raises(JobCancelledError):
+        transcribe_audio(video_path, cfg, has_audio=True, cancel_check=lambda: True)
 

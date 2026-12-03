@@ -28,6 +28,15 @@ def test_web_ui_end_to_end(
     home = client.get("/")
     assert home.status_code == 200
     assert "TokenCut Studio" in home.text
+    assert 'id="whisper_model"' in home.text
+    assert 'id="whisper_device"' in home.text
+    assert 'id="language"' in home.text
+    assert 'id="cancel-btn"' in home.text
+    assert "resp.status === 404" in home.text
+
+    # Missing job returns 404 (prevents polling storms cleanly)
+    assert client.get("/api/jobs/000000000000").status_code == 404
+    assert client.post("/api/jobs/000000000000/cancel").status_code == 404
 
     presets_resp = client.get("/api/presets")
     assert presets_resp.status_code == 200
@@ -42,6 +51,9 @@ def test_web_ui_end_to_end(
                 "preset": "lecture",
                 "mode": "all",
                 "target_model": "gemini",
+                "whisper_model": "tiny",
+                "whisper_device": "cpu",
+                "language": "en",
                 "ignore_webcam": "true",
                 "ocr_enhance": "false",
                 "extract_ocr": "false",
@@ -89,3 +101,8 @@ def test_web_ui_end_to_end(
     # Verify path-traversal attempt is rejected
     bad_grid = client.get(f"/api/jobs/{job_id}/grid/..%2Fmanifest.json")
     assert bad_grid.status_code in (400, 404)
+
+    # Cancel on already-finished job returns its terminal status cleanly
+    cancel_done = client.post(f"/api/jobs/{job_id}/cancel")
+    assert cancel_done.status_code == 200
+    assert cancel_done.json()["status"] == "done"

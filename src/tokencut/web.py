@@ -16,6 +16,7 @@ from tokencut.config import (
     PRESET_DESCRIPTIONS,
     PRESETS,
     CompressionConfig,
+    JobCancelledError,
     OutputMode,
     PresetName,
     TargetModel,
@@ -27,6 +28,8 @@ from tokencut.remote import is_url, probe_remote_video
 from tokencut.tokens import estimate_dry_run
 
 _JOB_ID_RE = re.compile(r"^[a-f0-9]{8,32}$")
+_ALLOWED_WHISPER_MODELS = {"tiny", "base", "small", "medium", "large-v3"}
+_ALLOWED_WHISPER_DEVICES = {"auto", "cpu", "cuda"}
 
 _HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
@@ -201,6 +204,23 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       <label class="field">End Time (optional)
         <input type="text" id="end" placeholder="e.g. 01:30:00" />
       </label>
+      <label class="field">Whisper Model
+        <select id="whisper_model">
+          <option value="tiny">tiny — fastest (~3×)</option>
+          <option value="base" selected>base — balanced</option>
+          <option value="small">small — accurate</option>
+        </select>
+      </label>
+      <label class="field">Language (optional)
+        <input type="text" id="language" placeholder="auto (e.g. ru, en)" />
+      </label>
+      <label class="field">Whisper Device
+        <select id="whisper_device">
+          <option value="auto" selected>auto (GPU if ready, else CPU)</option>
+          <option value="cpu">cpu (int8)</option>
+          <option value="cuda">cuda (NVIDIA GPU)</option>
+        </select>
+      </label>
     </div>
 
     <div class="checks">
@@ -212,6 +232,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 
     <div class="actions">
       <button class="primary" id="run-btn" type="button" onclick="startCompression()">Compress Video</button>
+      <button class="secondary hidden" id="cancel-btn" type="button" onclick="cancelCurrentJob()">Cancel</button>
       <button class="secondary hidden" id="est-btn" type="button" onclick="estimateUrl()">Estimate URL Tokens</button>
     </div>
 
@@ -246,6 +267,28 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 let activeSourceMode = 'file';
 let selectedFile = null;
 let pollTimer = null;
+let activeJobId = null;
+let jobStartedAt = 0;
+
+function formatElapsed(ms) {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function stopPolling() {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  activeJobId = null;
+  document.getElementById('cancel-btn').classList.add('hidden');
+  document.getElementById('cancel-btn').disabled = false;
+  document.getElementById('run-btn').disabled = false;
+}
 
 function switchMode(mode) {
   activeSourceMode = mode;
@@ -322,43 +365,77 @@ async function startCompression() {
   fd.append('token_budget', document.getElementById('token_budget').value.trim());
   fd.append('start', document.getElementById('start').value.trim());
   fd.append('end', document.getElementById('end').value.trim());
+  fd.append('whisper_model', document.getElementById('whisper_model').value);
+  fd.append('language', document.getElementById('language').value.trim());
+  fd.append('whisper_device', document.getElementById('whisper_device').value);
   fd.append('ignore_webcam', document.getElementById('ignore_webcam').checked ? 'true' : 'false');
   fd.append('ocr_enhance', document.getElementById('ocr_enhance').checked ? 'true' : 'false');
   fd.append('extract_ocr', document.getElementById('extract_ocr').checked ? 'true' : 'false');
   fd.append('no_audio', document.getElementById('no_audio').checked ? 'true' : 'false');
 
+  stopPolling();
   document.getElementById('run-btn').disabled = true;
   document.getElementById('results-card').classList.add('hidden');
   document.getElementById('progress-wrap').style.display = 'block';
   document.getElementById('bar-fill').style.width = '5%';
   document.getElementById('status-line').textContent = 'Uploading & starting compression...';
+  jobStartedAt = Date.now();
 
   try {
     const resp = await fetch('/api/jobs', { method: 'POST', body: fd });
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || 'Failed to queue job');
-    if (pollTimer) clearInterval(pollTimer);
-    pollTimer = setInterval(() => pollJob(data.job_id), 400);
+    activeJobId = data.job_id;
+    document.getElementById('cancel-btn').classList.remove('hidden');
+    pollTimer = setInterval(() => pollJob(data.job_id), 1000);
   } catch (err) {
     document.getElementById('status-line').innerHTML = `<span style="color:var(--red)">${err.message}</span>`;
-    document.getElementById('run-btn').disabled = false;
+    stopPolling();
   }
 }
 
-async function pollJob(jobId) {
-  const resp = await fetch(`/api/jobs/${jobId}`);
-  const job = await resp.json();
-  document.getElementById('bar-fill').style.width = `${job.progress || 0}%`;
-  document.getElementById('status-line').textContent = `${job.stage || ''}: ${job.message || ''}`;
+async function cancelCurrentJob() {
+  if (!activeJobId) return;
+  const btn = document.getElementById('cancel-btn');
+  btn.disabled = true;
+  document.getElementById('status-line').textContent = 'Cancelling job...';
+  try {
+    await fetch(`/api/jobs/${activeJobId}/cancel`, { method: 'POST' });
+  } catch (_) {}
+}
 
-  if (job.status === 'done') {
-    clearInterval(pollTimer);
-    document.getElementById('run-btn').disabled = false;
-    renderResults(jobId, job);
-  } else if (job.status === 'error') {
-    clearInterval(pollTimer);
-    document.getElementById('run-btn').disabled = false;
-    document.getElementById('status-line').innerHTML = `<span style="color:var(--red)">Error: ${job.error}</span>`;
+async function pollJob(jobId) {
+  try {
+    const resp = await fetch(`/api/jobs/${jobId}`);
+    if (resp.status === 404) {
+      stopPolling();
+      document.getElementById('status-line').innerHTML = '<span style="color:var(--red)">Session expired (server restarted). Please run again.</span>';
+      return;
+    }
+    const job = await resp.json();
+    if (!resp.ok) {
+      stopPolling();
+      document.getElementById('status-line').innerHTML = `<span style="color:var(--red)">Error: ${job.error || resp.status}</span>`;
+      return;
+    }
+
+    const elapsed = formatElapsed(Date.now() - jobStartedAt);
+    document.getElementById('bar-fill').style.width = `${job.progress || 0}%`;
+    document.getElementById('status-line').textContent = `${job.stage || ''}: ${job.message || ''} • ${elapsed} elapsed`;
+
+    if (job.status === 'done') {
+      stopPolling();
+      renderResults(jobId, job);
+    } else if (job.status === 'cancelled') {
+      stopPolling();
+      document.getElementById('status-line').textContent = `Cancelled (${elapsed} elapsed)`;
+    } else if (job.status === 'error') {
+      stopPolling();
+      document.getElementById('status-line').innerHTML = `<span style="color:var(--red)">Error: ${job.error}</span>`;
+    }
+  } catch (err) {
+    stopPolling();
+    document.getElementById('status-line').innerHTML = `<span style="color:var(--red)">Connection lost: ${err.message}</span>`;
   }
 }
 
@@ -513,6 +590,12 @@ def create_web_app(work_dir: Path | None = None) -> Any:
             end_raw = str(form.get("end") or "").strip()
 
             proxy_raw = str(form.get("proxy") or "").strip() or None
+            whisper_model_raw = str(form.get("whisper_model") or "base").strip().lower()
+            whisper_model = whisper_model_raw if whisper_model_raw in _ALLOWED_WHISPER_MODELS else "base"
+            whisper_device_raw = str(form.get("whisper_device") or "auto").strip().lower()
+            whisper_device = whisper_device_raw if whisper_device_raw in _ALLOWED_WHISPER_DEVICES else "auto"
+            language_raw = str(form.get("language") or "").strip() or None
+
             cfg = CompressionConfig.from_preset(
                 preset=preset,
                 mode=mode,
@@ -524,6 +607,9 @@ def create_web_app(work_dir: Path | None = None) -> Any:
                 ocr_enhance=_parse_bool(form.get("ocr_enhance"), False),
                 extract_ocr=_parse_bool(form.get("extract_ocr"), False),
                 proxy=proxy_raw,
+                whisper_model=whisper_model,
+                whisper_device=whisper_device,
+                language=language_raw,
                 transcribe=not _parse_bool(form.get("no_audio"), False),
             )
 
@@ -546,6 +632,7 @@ def create_web_app(work_dir: Path | None = None) -> Any:
             shutil.rmtree(job_dir, ignore_errors=True)
             return JSONResponse({"error": _strip_ansi(str(exc))}, status_code=400)
 
+        cancel_event = threading.Event()
         with lock:
             jobs[job_id] = {
                 "status": "running",
@@ -553,6 +640,7 @@ def create_web_app(work_dir: Path | None = None) -> Any:
                 "progress": 2,
                 "message": "Starting pipeline",
                 "job_dir": job_dir,
+                "cancel_event": cancel_event,
                 "result": None,
                 "error": None,
             }
@@ -577,7 +665,13 @@ def create_web_app(work_dir: Path | None = None) -> Any:
                         jobs[job_id]["message"] = msg
 
             try:
-                res = compress_video(source, output_dir=out_dir, config=cfg, progress_cb=_cb)
+                res = compress_video(
+                    source,
+                    output_dir=out_dir,
+                    config=cfg,
+                    progress_cb=_cb,
+                    cancel_check=cancel_event.is_set,
+                )
                 transcript_preview = (
                     res.transcript_path.read_text(encoding="utf-8")[:4000]
                     if res.transcript_path and res.transcript_path.is_file()
@@ -595,6 +689,10 @@ def create_web_app(work_dir: Path | None = None) -> Any:
                     jobs[job_id]["result"] = res
                     jobs[job_id]["transcript_preview"] = transcript_preview
                     jobs[job_id]["ocr_preview"] = ocr_preview
+            except JobCancelledError:
+                with lock:
+                    jobs[job_id]["status"] = "cancelled"
+                    jobs[job_id]["message"] = "Cancelled by user"
             except Exception as exc:
                 with lock:
                     jobs[job_id]["status"] = "error"
@@ -603,6 +701,20 @@ def create_web_app(work_dir: Path | None = None) -> Any:
         thread = threading.Thread(target=_worker, daemon=True)
         thread.start()
         return JSONResponse({"job_id": job_id}, status_code=202)
+
+    async def api_cancel_job(request: Request) -> JSONResponse:
+        job_id = request.path_params["job_id"]
+        if not _valid_job_id(job_id):
+            return JSONResponse({"error": "Invalid job id"}, status_code=400)
+        with lock:
+            job = jobs.get(job_id)
+            if job is None:
+                return JSONResponse({"error": "Job not found"}, status_code=404)
+            if job["status"] == "running":
+                job["cancel_event"].set()
+                job["message"] = "Cancelling..."
+                return JSONResponse({"status": "cancelling"})
+            return JSONResponse({"status": job["status"]})
 
     async def api_get_job(request: Request) -> JSONResponse:
         job_id = request.path_params["job_id"]
@@ -681,6 +793,7 @@ def create_web_app(work_dir: Path | None = None) -> Any:
         Route("/api/estimate", api_estimate, methods=["POST"]),
         Route("/api/jobs", api_create_job, methods=["POST"]),
         Route("/api/jobs/{job_id}", api_get_job, methods=["GET"]),
+        Route("/api/jobs/{job_id}/cancel", api_cancel_job, methods=["POST"]),
         Route("/api/jobs/{job_id}/grid/{filename}", api_get_grid, methods=["GET"]),
         Route("/api/jobs/{job_id}/download/{kind}", api_download, methods=["GET"]),
     ]
@@ -698,6 +811,7 @@ def run_web_ui(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = T
         ) from exc
 
     app = create_web_app()
+    print(f"TokenCut Studio running at http://{host}:{port} (Ctrl+C to stop)")
     if open_browser:
         threading.Timer(0.8, lambda: webbrowser.open(f"http://{host}:{port}")).start()
-    uvicorn.run(app, host=host, port=port)
+    uvicorn.run(app, host=host, port=port, access_log=False)
