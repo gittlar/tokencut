@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tokencut"
-version = "0.5.0"
+version = "0.5.1"
 description = "Compress long videos for multimodal LLMs by 10-30x in token usage without losing comprehension."
 readme = "README.md"
 license = "MIT"

@@ -71,15 +71,18 @@ def _extract_chapters(info: dict[str, Any]) -> tuple[Chapter, ...]:
     return tuple(chapters)
 
 
-def probe_remote_video(url: str) -> VideoInfo:
+def probe_remote_video(url: str, proxy: str | None = None) -> VideoInfo:
     """Fetch remote video metadata via yt-dlp without downloading the video."""
     yt_dlp = _import_yt_dlp()
-    ydl_opts = {
+    ydl_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
+        "nocolor": True,
         "skip_download": True,
         "noplaylist": True,
     }
+    if proxy:
+        ydl_opts["proxy"] = proxy
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
 
@@ -139,6 +142,7 @@ def download_remote_video(
     dest_dir: Path,
     language: str | None = None,
     fetch_subtitles: bool = True,
+    proxy: str | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> RemoteDownload:
     """Download a remote video (<=720p) and optional subtitles into `dest_dir`."""
@@ -166,6 +170,7 @@ def download_remote_video(
     ydl_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
+        "nocolor": True,
         "noplaylist": True,
         "ffmpeg_location": get_ffmpeg_binary(),
         "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best",
@@ -173,6 +178,8 @@ def download_remote_video(
         "outtmpl": str(dest_dir / "%(id)s.%(ext)s"),
         "progress_hooks": [_hook],
     }
+    if proxy:
+        ydl_opts["proxy"] = proxy
 
     if fetch_subtitles:
         ydl_opts.update(

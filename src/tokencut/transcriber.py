@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import re
 import tempfile
+import wave
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+import numpy as np
 
 from tokencut.config import CompressionConfig
 from tokencut.media import extract_audio_wav, format_timestamp
@@ -153,21 +156,37 @@ def load_subtitles(path: Path) -> Transcript:
     return Transcript(segments=segments, language=None, source="subtitles")
 
 
-def _resolve_whisper_device(requested: str) -> tuple[str, str]:
-    """Pick `(device, compute_type)` for faster-whisper."""
+def _load_wav_float32(wav_path: Path) -> np.ndarray:
+    """Read a PCM16 WAV file into a normalized 1D float32 numpy array (bypasses PyAV)."""
+    with wave.open(str(wav_path), "rb") as wf:
+        n_channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        n_frames = wf.getnframes()
+        if sampwidth != 2:
+            raise ValueError(f"Expected 16-bit PCM WAV, got {sampwidth * 8}-bit.")
+        raw = wf.readframes(n_frames)
+
+    pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    if n_channels > 1 and pcm.size > 0:
+        pcm = pcm.reshape(-1, n_channels).mean(axis=1)
+    return pcm
+
+
+def _candidate_whisper_configs(requested: str) -> list[tuple[str, str]]:
+    """Return ordered `(device, compute_type)` fallback candidates."""
     if requested == "cpu":
-        return "cpu", "int8"
+        return [("cpu", "int8")]
     if requested == "cuda":
-        return "cuda", "float16"
+        return [("cuda", "float16"), ("cuda", "int8"), ("cpu", "int8")]
 
     try:
         import ctranslate2
 
         if ctranslate2.get_cuda_device_count() > 0:
-            return "cuda", "float16"
+            return [("cuda", "float16"), ("cuda", "int8"), ("cpu", "int8")]
     except Exception:
         pass
-    return "cpu", "int8"
+    return [("cpu", "int8")]
 
 
 def transcribe_audio(
@@ -201,48 +220,54 @@ def transcribe_audio(
         if progress_cb:
             progress_cb(0.1, "Extracting 16kHz audio track")
         extract_audio_wav(video_path, wav_path, start_sec=config.start_sec, end_sec=config.end_sec)
+        audio_array = _load_wav_float32(wav_path)
 
-        device, compute_type = _resolve_whisper_device(config.whisper_device)
-        if progress_cb:
-            progress_cb(0.25, f"Loading Whisper '{config.whisper_model}' ({device}/{compute_type})")
-
-        try:
-            model = WhisperModel(config.whisper_model, device=device, compute_type=compute_type)
-        except Exception:
-            if device == "cuda":
-                device, compute_type = "cpu", "int8"
-                model = WhisperModel(config.whisper_model, device=device, compute_type=compute_type)
-            else:
-                raise
-
-        segments_iter, info = model.transcribe(
-            str(wav_path),
-            language=config.language,
-            vad_filter=True,
-        )
-
+        candidates = _candidate_whisper_configs(config.whisper_device)
         offset = float(config.start_sec or 0.0)
         segments: list[TranscriptSegment] = []
-        total_dur = max(float(getattr(info, "duration", 0.0) or 0.0), 1.0)
-        for seg in segments_iter:
-            text = " ".join(seg.text.split())
-            if text:
-                segments.append(
-                    TranscriptSegment(
-                        start=float(seg.start) + offset,
-                        end=float(seg.end) + offset,
-                        text=text,
-                    )
+        detected_lang = config.language
+        last_exc: Exception | None = None
+
+        for device, compute_type in candidates:
+            try:
+                if progress_cb:
+                    progress_cb(0.25, f"Loading Whisper '{config.whisper_model}' ({device}/{compute_type})")
+                model = WhisperModel(config.whisper_model, device=device, compute_type=compute_type)
+                segments_iter, info = model.transcribe(
+                    audio_array,
+                    language=config.language,
+                    vad_filter=True,
                 )
-            if progress_cb:
-                frac = min(0.99, 0.25 + 0.75 * (float(seg.end) / total_dur))
-                progress_cb(frac, f"Transcribing ({format_timestamp(float(seg.end) + offset)})")
+                segments = []
+                total_dur = max(float(getattr(info, "duration", 0.0) or 0.0), 1.0)
+                for seg in segments_iter:
+                    text = " ".join(seg.text.split())
+                    if text:
+                        segments.append(
+                            TranscriptSegment(
+                                start=float(seg.start) + offset,
+                                end=float(seg.end) + offset,
+                                text=text,
+                            )
+                        )
+                    if progress_cb:
+                        frac = min(0.99, 0.25 + 0.75 * (float(seg.end) / total_dur))
+                        progress_cb(frac, f"Transcribing ({format_timestamp(float(seg.end) + offset)})")
+                detected_lang = getattr(info, "language", config.language)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                continue
+
+        if last_exc is not None:
+            raise last_exc
 
         if progress_cb:
             progress_cb(1.0, f"Transcribed {len(segments)} segments")
 
         return Transcript(
             segments=segments,
-            language=getattr(info, "language", config.language),
+            language=detected_lang,
             source="whisper",
         )

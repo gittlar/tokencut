@@ -96,10 +96,13 @@ def test_download_remote_video_mocked(
         dest_dir=tmp_path / "dl",
         language="en",
         fetch_subtitles=True,
+        proxy="http://127.0.0.1:7890",
     )
     assert dl.video_path.is_file()
     assert dl.subtitle_path is not None and dl.subtitle_path.name == "demo123.en.srt"
     assert Path(captured_opts["ffmpeg_location"]).exists()
+    assert captured_opts["nocolor"] is True
+    assert captured_opts["proxy"] == "http://127.0.0.1:7890"
 
 
 def test_cli_remote_estimate_and_compress_pdf(

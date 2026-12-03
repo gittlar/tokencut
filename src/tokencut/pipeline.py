@@ -91,6 +91,7 @@ def compress_video(
                 dest_dir=dl_dir,
                 language=cfg.language,
                 fetch_subtitles=(cfg.transcribe and cfg.subtitles_path is None and not cfg.force_whisper),
+                proxy=cfg.proxy,
                 progress_cb=_download_cb,
             )
             remote_chapters = dl.chapters

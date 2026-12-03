@@ -179,6 +179,9 @@ def compress(
     keep_download: Annotated[
         bool, typer.Option("--keep-download", help="Keep downloaded remote video inside output directory.")
     ] = False,
+    proxy: Annotated[
+        str | None, typer.Option("--proxy", help="HTTP/SOCKS proxy URL for remote downloads.")
+    ] = None,
     cache: Annotated[
         bool, typer.Option("--cache", help="Reuse or populate local compression cache (when -o is omitted).")
     ] = False,
@@ -215,6 +218,7 @@ def compress(
             ocr_enhance=ocr_enhance,
             force_whisper=force_whisper,
             keep_download=keep_download,
+            proxy=proxy,
         )
     except Exception as exc:
         console.print(f"[red]Configuration error:[/red] {exc}")
@@ -373,6 +377,9 @@ def estimate(
     language: Annotated[
         str | None, typer.Option("--language", help="Language hint (e.g. 'ru' uses 5.5 tok/s speech rate).")
     ] = None,
+    proxy: Annotated[
+        str | None, typer.Option("--proxy", help="HTTP/SOCKS proxy URL for remote video probing.")
+    ] = None,
     no_audio: Annotated[bool, typer.Option("--no-audio", help="Estimate without audio transcription.")] = False,
 ) -> None:
     """Estimate original vs compressed token usage without processing the video."""
@@ -388,6 +395,7 @@ def estimate(
             start_sec=parsed_start,
             end_sec=parsed_end,
             language=language,
+            proxy=proxy,
             transcribe=not no_audio,
         )
     except Exception as exc:
@@ -396,7 +404,7 @@ def estimate(
 
     try:
         if is_url(source):
-            info = probe_remote_video(source)
+            info = probe_remote_video(source, proxy=proxy)
         else:
             local_path = Path(source)
             if not local_path.is_file():
@@ -483,6 +491,9 @@ def ask(
         bool | None, typer.Option("--ocr-enhance/--no-ocr-enhance", help="Grayscale contrast sharpening.")
     ] = None,
     no_audio: Annotated[bool, typer.Option("--no-audio", help="Skip audio transcription.")] = False,
+    proxy: Annotated[
+        str | None, typer.Option("--proxy", help="HTTP/SOCKS proxy URL for remote downloads.")
+    ] = None,
     no_cache: Annotated[bool, typer.Option("--no-cache", help="Bypass local compression cache.")] = False,
 ) -> None:
     """Ask a question about a long video or URL (compresses once, reuses local cache)."""
@@ -510,6 +521,7 @@ def ask(
             subtitles_path=subtitles,
             extract_ocr=ocr,
             ocr_enhance=ocr_enhance,
+            proxy=proxy,
             transcribe=not no_audio,
         )
     except Exception as exc:

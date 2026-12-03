@@ -209,6 +209,7 @@ class CompressionConfig(BaseModel):
     subtitles_path: Path | None = None
     force_whisper: bool = False
     keep_download: bool = False
+    proxy: str | None = None
     speech_cues: bool = True
     show_timestamps: bool = True
     start_sec: float | None = Field(default=None, ge=0.0)

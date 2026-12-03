@@ -9,7 +9,12 @@ from pathlib import Path
 
 from starlette.testclient import TestClient
 
-from tokencut.web import create_web_app
+from tokencut.web import _strip_ansi, create_web_app
+
+
+def test_strip_ansi() -> None:
+    raw = "\x1b[0;31mERROR:\x1b[0m [youtube] Connection aborted"
+    assert _strip_ansi(raw) == "ERROR: [youtube] Connection aborted"
 
 
 def test_web_ui_end_to_end(

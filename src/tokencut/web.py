@@ -156,9 +156,14 @@ _HTML_PAGE = r"""<!DOCTYPE html>
     </div>
 
     <div id="pane-url" class="hidden">
-      <label class="field">Video URL (YouTube, etc.)
-        <input type="text" id="url-input" placeholder="https://youtu.be/..." />
-      </label>
+      <div class="grid-form" style="margin-top:0;">
+        <label class="field" style="grid-column:span 2;">Video URL (YouTube, etc.)
+          <input type="text" id="url-input" placeholder="https://youtu.be/..." />
+        </label>
+        <label class="field">Proxy URL (optional)
+          <input type="text" id="proxy-input" placeholder="http://127.0.0.1:7890" />
+        </label>
+      </div>
     </div>
 
     <div class="grid-form">
@@ -283,6 +288,7 @@ async function estimateUrl() {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
         url,
+        proxy: document.getElementById('proxy-input').value.trim() || null,
         preset: document.getElementById('preset').value,
         token_budget: document.getElementById('token_budget').value.trim() || null,
         target_model: document.getElementById('target').value,
@@ -308,6 +314,7 @@ async function startCompression() {
     const url = document.getElementById('url-input').value.trim();
     if (!url) return alert('Please enter a video URL.');
     fd.append('url', url);
+    fd.append('proxy', document.getElementById('proxy-input').value.trim());
   }
   fd.append('preset', document.getElementById('preset').value);
   fd.append('mode', document.getElementById('mode').value);
@@ -401,6 +408,13 @@ function openLightbox(src) {
 """
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
 def _parse_bool(val: Any, default: bool = False) -> bool:
     if val is None:
         return default
@@ -459,6 +473,7 @@ def create_web_app(work_dir: Path | None = None) -> Any:
             budget_raw = body.get("token_budget")
             start_raw = body.get("start")
             end_raw = body.get("end")
+            proxy_raw = str(body.get("proxy") or "").strip() or None
             cfg = CompressionConfig.from_preset(
                 preset=preset,
                 token_budget=parse_token_budget(budget_raw) if budget_raw else None,
@@ -466,8 +481,9 @@ def create_web_app(work_dir: Path | None = None) -> Any:
                 start_sec=parse_timestamp(start_raw) if start_raw else None,
                 end_sec=parse_timestamp(end_raw) if end_raw else None,
                 language=body.get("language") or None,
+                proxy=proxy_raw,
             )
-            info = probe_remote_video(url)
+            info = probe_remote_video(url, proxy=proxy_raw)
             est = estimate_dry_run(info, cfg)
             return JSONResponse(
                 {
@@ -479,7 +495,7 @@ def create_web_app(work_dir: Path | None = None) -> Any:
                 }
             )
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse({"error": _strip_ansi(str(exc))}, status_code=400)
 
     async def api_create_job(request: Request) -> JSONResponse:
         job_id = uuid.uuid4().hex[:12]
@@ -496,6 +512,7 @@ def create_web_app(work_dir: Path | None = None) -> Any:
             start_raw = str(form.get("start") or "").strip()
             end_raw = str(form.get("end") or "").strip()
 
+            proxy_raw = str(form.get("proxy") or "").strip() or None
             cfg = CompressionConfig.from_preset(
                 preset=preset,
                 mode=mode,
@@ -506,6 +523,7 @@ def create_web_app(work_dir: Path | None = None) -> Any:
                 ignore_webcam=_parse_bool(form.get("ignore_webcam"), True),
                 ocr_enhance=_parse_bool(form.get("ocr_enhance"), False),
                 extract_ocr=_parse_bool(form.get("extract_ocr"), False),
+                proxy=proxy_raw,
                 transcribe=not _parse_bool(form.get("no_audio"), False),
             )
 
@@ -526,7 +544,7 @@ def create_web_app(work_dir: Path | None = None) -> Any:
                 return JSONResponse({"error": "Upload a video file or provide a valid URL."}, status_code=400)
         except Exception as exc:
             shutil.rmtree(job_dir, ignore_errors=True)
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse({"error": _strip_ansi(str(exc))}, status_code=400)
 
         with lock:
             jobs[job_id] = {
@@ -580,7 +598,7 @@ def create_web_app(work_dir: Path | None = None) -> Any:
             except Exception as exc:
                 with lock:
                     jobs[job_id]["status"] = "error"
-                    jobs[job_id]["error"] = str(exc)
+                    jobs[job_id]["error"] = _strip_ansi(str(exc))
 
         thread = threading.Thread(target=_worker, daemon=True)
         thread.start()
