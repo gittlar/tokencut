@@ -16,7 +16,7 @@ runner = CliRunner()
 def test_cli_presets() -> None:
     res = runner.invoke(app, ["presets"])
     assert res.exit_code == 0
-    for name in ("balanced", "lecture", "coding", "podcast", "dynamic"):
+    for name in ("balanced", "lecture", "coding", "podcast", "dynamic", "ocr"):
         assert name in res.stdout
 
 
@@ -60,6 +60,18 @@ def test_cli_compress_end_to_end(
 def test_mcp_server_instantiation() -> None:
     server = create_mcp_server()
     assert server is not None
+    # Verify all 5 tools (including Stage-2 zoom & frame) are registered
+    import asyncio
+
+    tools = asyncio.run(server.list_tools())
+    tool_names = {t.name for t in tools}
+    assert {
+        "compress_video_for_llm",
+        "estimate_video_tokens",
+        "extract_hq_frame",
+        "zoom_video_interval",
+        "list_presets",
+    }.issubset(tool_names)
 
 
 def test_cli_compress_all_mode(

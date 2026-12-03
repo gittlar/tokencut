@@ -19,6 +19,7 @@ from tokencut.composer import (
 )
 from tokencut.config import CompressionConfig, OutputMode
 from tokencut.media import Chapter, VideoInfo, probe_video
+from tokencut.ocr import OcrEntry, extract_keyframes_ocr, format_ocr_entries
 from tokencut.remote import download_remote_video, is_url, sanitize_filename
 from tokencut.sampler import sample_keyframes
 from tokencut.tokens import TokenStats, calculate_token_stats, estimate_text_tokens, solve_frame_budget
@@ -45,6 +46,7 @@ class CompressionResult(BaseModel):
     token_stats: TokenStats
     elapsed_sec: float
     chapters_count: int = 0
+    ocr_entries_count: int = 0
     effective_max_frames: int | None = None
     start_sec: float | None = None
     end_sec: float | None = None
@@ -193,7 +195,7 @@ def compress_video(
             max(win_start, ch.start) for ch in active_chapters if ch.start <= win_end
         ]
 
-        # 3. Sample deduplicated keyframes (using full `info` so timestamps remain in original clock)
+        # 3. Sample deduplicated keyframes
         def _sample_cb(frac: float, msg: str) -> None:
             _emit(progress_cb, "sample", frac, msg)
 
@@ -206,7 +208,16 @@ def compress_video(
             progress_cb=_sample_cb,
         )
 
-        # 4. Compose contact-sheet grids (keep on disk for bundle/both/all; temp for standalone pdf/mp4)
+        # 3.5 Optional local OCR extraction over selected keyframes
+        ocr_entries: list[OcrEntry] = []
+        if effective_cfg.extract_ocr:
+            def _ocr_cb(frac: float, msg: str) -> None:
+                _emit(progress_cb, "ocr", frac, msg)
+
+            ocr_entries = extract_keyframes_ocr(keyframes, progress_cb=_ocr_cb)
+        ocr_text = format_ocr_entries(ocr_entries)
+
+        # 4. Compose contact-sheet grids
         keep_grids = effective_cfg.mode in (OutputMode.BUNDLE, OutputMode.BOTH, OutputMode.ALL)
         if keep_grids:
             grids_parent = target_dir
@@ -228,12 +239,13 @@ def compress_video(
             mp4_out = target_dir / f"{safe_stem}_tokencut.mp4"
             mp4_path = compose_ai_mp4(grids=grids, output_mp4=mp4_out)
 
-        # 6. Token stats (computed against sliced duration)
+        # 6. Token stats
         _emit(progress_cb, "compose", 0.72, "Calculating token savings")
         stats = calculate_token_stats(
             info=effective_info,
             grid_dimensions=[(g.width, g.height) for g in grids],
             transcript_text=compact_text,
+            ocr_text=ocr_text,
         )
 
         # 7. Optional single-file AI PDF
@@ -250,6 +262,7 @@ def compress_video(
                 stats=stats,
                 config=effective_cfg,
                 chapters=active_chapters,
+                ocr_entries=ocr_entries,
             )
 
         # 8. Bundle documents & manifest
@@ -266,6 +279,7 @@ def compress_video(
             pdf_path=pdf_path,
             grids_kept=keep_grids,
             chapters=active_chapters,
+            ocr_entries=ocr_entries,
         )
         _emit(progress_cb, "compose", 1.0, "Done")
 
@@ -286,6 +300,7 @@ def compress_video(
             token_stats=stats,
             elapsed_sec=elapsed,
             chapters_count=len(active_chapters),
+            ocr_entries_count=len(ocr_entries),
             effective_max_frames=effective_cfg.max_frames,
             start_sec=effective_cfg.start_sec,
             end_sec=effective_cfg.end_sec,

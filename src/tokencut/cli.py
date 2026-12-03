@@ -24,6 +24,7 @@ from tokencut.media import format_timestamp, parse_timestamp, probe_video
 from tokencut.pipeline import CompressionResult, compress_video
 from tokencut.remote import is_url, probe_remote_video
 from tokencut.tokens import estimate_dry_run
+from tokencut.zoom import CropBox, extract_hq_frame, zoom_video_interval
 
 app = typer.Typer(
     name="tokencut",
@@ -43,13 +44,13 @@ def _print_result_report(result: CompressionResult) -> None:
     table.add_column("Savings", justify="right", style="bold yellow")
 
     table.add_row(
-        "Gemini (Standard 1 FPS)",
+        "Gemini (High 1 FPS)",
         f"{s.original_video_tokens_standard:,} tok",
         f"{s.compressed_total_gemini:,} tok",
         f"{s.compression_ratio_standard}x ({s.savings_percent_standard}%)",
     )
     table.add_row(
-        "Gemini (Low-Res)",
+        "Gemini (Low/Med)",
         f"{s.original_video_tokens_low:,} tok",
         f"{s.compressed_total_gemini:,} tok",
         f"{s.compression_ratio_low}x ({s.savings_percent_low}%)",
@@ -83,6 +84,7 @@ def _print_result_report(result: CompressionResult) -> None:
         slice_info = f" | [bold]Range:[/bold] {s_str} -> {e_str}"
 
     chap_info = f" | [bold]Chapters:[/bold] {result.chapters_count}" if result.chapters_count > 0 else ""
+    ocr_info = f" | [bold]OCR tokens:[/bold] {s.ocr_tokens:,}" if result.ocr_entries_count > 0 else ""
 
     details = [
         (
@@ -90,7 +92,7 @@ def _print_result_report(result: CompressionResult) -> None:
             f"{slice_info}{chap_info} | [bold]Elapsed:[/bold] {result.elapsed_sec}s"
         ),
         f"[bold]Keyframes:[/bold] {result.keyframes_count} frames -> {result.grids_count} contact-sheet grid(s)",
-        f"[bold]Transcript tokens:[/bold] {s.transcript_tokens:,} | [bold]Grid image tokens (Gemini):[/bold] {s.compressed_image_tokens_gemini:,}",
+        f"[bold]Transcript tokens:[/bold] {s.transcript_tokens:,}{ocr_info} | [bold]Grid image tokens (Gemini):[/bold] {s.compressed_image_tokens_gemini:,}",
         f"[bold]Output dir:[/bold] {result.output_dir}",
     ]
     if result.pdf_path:
@@ -156,6 +158,17 @@ def compress(
             help="Suppress persistent corner webcam motion (defaults to preset setting).",
         ),
     ] = None,
+    ocr: Annotated[
+        bool,
+        typer.Option("--ocr", help="Extract on-screen text from keyframes using local RapidOCR."),
+    ] = False,
+    ocr_enhance: Annotated[
+        bool | None,
+        typer.Option(
+            "--ocr-enhance/--no-ocr-enhance",
+            help="Apply grayscale + contrast + sharpen preprocessing to frames.",
+        ),
+    ] = None,
     force_whisper: Annotated[
         bool, typer.Option("--force-whisper", help="Run local Whisper even when remote subtitles exist.")
     ] = False,
@@ -191,6 +204,8 @@ def compress(
             language=language,
             transcribe=not no_audio,
             ignore_webcam=ignore_webcam,
+            extract_ocr=ocr,
+            ocr_enhance=ocr_enhance,
             force_whisper=force_whisper,
             keep_download=keep_download,
         )
@@ -210,18 +225,20 @@ def compress(
 
         if remote:
             stage_weights = {
-                "download": (0, 25),
-                "probe": (25, 30),
-                "transcribe": (30, 55),
-                "sample": (55, 85),
-                "compose": (85, 100),
+                "download": (0, 22),
+                "probe": (22, 27),
+                "transcribe": (27, 50),
+                "sample": (50, 78),
+                "ocr": (78, 88),
+                "compose": (88, 100),
             }
         else:
             stage_weights = {
                 "probe": (0, 5),
-                "transcribe": (5, 45),
-                "sample": (45, 85),
-                "compose": (85, 100),
+                "transcribe": (5, 42),
+                "sample": (42, 76),
+                "ocr": (76, 86),
+                "compose": (86, 100),
             }
 
         def _on_progress(stage: str, frac: float, message: str) -> None:
@@ -241,6 +258,77 @@ def compress(
             raise typer.Exit(code=1) from exc
 
     _print_result_report(result)
+
+
+@app.command()
+def frame(
+    video: Annotated[Path, typer.Argument(exists=True, dir_okay=False, readable=True, help="Local video file.")],
+    timestamp: Annotated[str, typer.Argument(help="Timestamp (e.g. 01:23:45, 5m, or seconds).")],
+    output: Annotated[Path | None, typer.Option("-o", "--output", help="Output JPEG file path.")] = None,
+    max_width: Annotated[int, typer.Option("--max-width", min=128, max=4096, help="Maximum width in pixels.")] = 1920,
+    crop: Annotated[str | None, typer.Option("--crop", help="Normalized ROI 'x,y,w,h', e.g. '0.5,0.5,0.5,0.5'.")] = None,
+    ocr_enhance: Annotated[bool, typer.Option("--ocr-enhance", help="Apply high-contrast grayscale sharpening.")] = False,
+) -> None:
+    """Extract a single high-resolution frame (with optional ROI crop) for close-up inspection."""
+    try:
+        ts_sec = parse_timestamp(timestamp)
+        crop_box = CropBox.parse(crop) if crop else None
+        out_path = output or (video.parent / f"{video.stem}_frame_{int(round(ts_sec))}s.jpg")
+        res = extract_hq_frame(
+            video_path=video,
+            timestamp_sec=ts_sec,
+            output_path=out_path,
+            max_width=max_width,
+            crop=crop_box,
+            ocr_enhance=ocr_enhance,
+        )
+    except Exception as exc:
+        console.print(f"[red]Frame extraction failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[green]Saved HQ frame:[/green] {res['path']} "
+        f"({res['width']}x{res['height']} @ {res['timestamp_hms']})"
+    )
+
+
+@app.command()
+def zoom(
+    video: Annotated[Path, typer.Argument(exists=True, dir_okay=False, readable=True, help="Local video file.")],
+    start: Annotated[str, typer.Argument(help="Interval start timestamp (e.g. 00:05:00 or seconds).")],
+    end: Annotated[str, typer.Argument(help="Interval end timestamp (e.g. 00:05:30 or seconds).")],
+    output_dir: Annotated[Path | None, typer.Option("-o", "--output", help="Output directory.")] = None,
+    max_frames: Annotated[int, typer.Option("--max-frames", min=1, max=64, help="Frames to capture in interval.")] = 16,
+    grid: Annotated[str, typer.Option("--grid", help="Contact-sheet layout, e.g. 2x2 or 3x3.")] = "2x2",
+    tile_width: Annotated[int, typer.Option("--tile-width", min=128, max=1920, help="Tile width in pixels.")] = 768,
+    crop: Annotated[str | None, typer.Option("--crop", help="Normalized ROI 'x,y,w,h', e.g. '0.5,0.5,0.5,0.5'.")] = None,
+    ocr_enhance: Annotated[bool, typer.Option("--ocr-enhance", help="Apply high-contrast grayscale sharpening.")] = False,
+) -> None:
+    """Zoom into a short interval and render high-resolution contact sheets."""
+    try:
+        s_sec = parse_timestamp(start)
+        e_sec = parse_timestamp(end)
+        crop_box = CropBox.parse(crop) if crop else None
+        out_dir = output_dir or (video.parent / f"{video.stem}_zoom_{int(s_sec)}_{int(e_sec)}")
+        res = zoom_video_interval(
+            video_path=video,
+            start_sec=s_sec,
+            end_sec=e_sec,
+            output_dir=out_dir,
+            max_frames=max_frames,
+            grid=grid,
+            tile_width=tile_width,
+            crop=crop_box,
+            ocr_enhance=ocr_enhance,
+        )
+    except Exception as exc:
+        console.print(f"[red]Zoom failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[green]Saved {res['grids_count']} zoom grid(s) ({res['frames_count']} frames)[/green] "
+        f"for {res['start_hms']} -> {res['end_hms']} in {res['output_dir']}"
+    )
 
 
 @app.command()
@@ -266,6 +354,9 @@ def estimate(
         str | None,
         typer.Option("--end", help="End timestamp (e.g. 02:40:00, 45m, or seconds)."),
     ] = None,
+    language: Annotated[
+        str | None, typer.Option("--language", help="Language hint (e.g. 'ru' uses 5.5 tok/s speech rate).")
+    ] = None,
     no_audio: Annotated[bool, typer.Option("--no-audio", help="Estimate without audio transcription.")] = False,
 ) -> None:
     """Estimate original vs compressed token usage without processing the video."""
@@ -280,6 +371,7 @@ def estimate(
             target_model=target,
             start_sec=parsed_start,
             end_sec=parsed_end,
+            language=language,
             transcribe=not no_audio,
         )
     except Exception as exc:
@@ -317,8 +409,8 @@ def estimate(
         "Estimated Keyframes / Grids",
         f"~{est['estimated_keyframes']} frames -> ~{est['estimated_grids']} grids ({est['grid_dimensions']})",
     )
-    table.add_row("Original Gemini (Standard)", f"{s.original_video_tokens_standard:,} tokens (${s.estimated_cost_original_usd:.4f})")
-    table.add_row("Original Gemini (Low-Res)", f"{s.original_video_tokens_low:,} tokens")
+    table.add_row("Original Gemini (High 1 FPS)", f"{s.original_video_tokens_standard:,} tokens (${s.estimated_cost_original_usd:.4f})")
+    table.add_row("Original Gemini (Low/Med)", f"{s.original_video_tokens_low:,} tokens")
     table.add_row("Estimated Compressed (Gemini)", f"{s.compressed_total_gemini:,} tokens (${s.estimated_cost_compressed_usd:.4f})")
     table.add_row("Estimated Compressed (Claude)", f"{s.compressed_total_claude:,} tokens")
     table.add_row("Estimated Compressed (GPT-4o)", f"{s.compressed_total_openai:,} tokens")

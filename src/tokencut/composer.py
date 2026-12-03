@@ -16,6 +16,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from tokencut.config import CompressionConfig
 from tokencut.media import Chapter, VideoInfo, format_timestamp, get_ffmpeg_binary
+from tokencut.ocr import OcrEntry, format_ocr_entries
 from tokencut.sampler import Keyframe
 from tokencut.tokens import TokenStats
 from tokencut.transcriber import Transcript, TranscriptSegment
@@ -156,7 +157,8 @@ def compose_grids(
                 canvas.paste(empty_tile, (x, y))
 
         out_path = grids_dir / f"grid_{grid_idx + 1:04d}.jpg"
-        canvas.save(out_path, format="JPEG", quality=config.jpeg_quality, optimize=True)
+        out_img = canvas.convert("L") if config.ocr_enhance else canvas
+        out_img.save(out_path, format="JPEG", quality=config.jpeg_quality, optimize=True)
 
         artifacts.append(
             GridArtifact(
@@ -282,6 +284,7 @@ def compose_ai_pdf(
     stats: TokenStats,
     config: CompressionConfig,
     chapters: Sequence[Chapter] = (),
+    ocr_entries: Sequence[OcrEntry] = (),
 ) -> Path:
     """Create a single-file AI-ready PDF combining contact sheets and time-aligned transcript."""
     if not grids:
@@ -397,6 +400,17 @@ def compose_ai_pdf(
         body = segment_text if segment_text else "[No spoken dialogue in this window]"
         pdf.multi_cell(usable_w, 4.8, _pdf_safe_text(body, is_unicode))
 
+        if ocr_entries:
+            window_ocr = [
+                e for e in ocr_entries if start_num <= e.frame_index <= end_num
+            ]
+            if window_ocr:
+                pdf.ln(2)
+                pdf.set_font(font_name, "B", 9.5)
+                pdf.cell(0, 6, _pdf_safe_text("On-Screen Text (OCR)", is_unicode), new_x="LMARGIN", new_y="NEXT")
+                pdf.set_font(font_name, "", 8.5)
+                pdf.multi_cell(usable_w, 4.4, _pdf_safe_text(format_ocr_entries(window_ocr), is_unicode))
+
     pdf.output(str(output_pdf))
     return output_pdf
 
@@ -413,6 +427,7 @@ def write_bundle_docs(
     pdf_path: Path | None = None,
     grids_kept: bool = True,
     chapters: Sequence[Chapter] = (),
+    ocr_entries: Sequence[OcrEntry] = (),
 ) -> tuple[Path | None, Path | None, Path]:
     """Write `transcript.txt`, `prompt.md`, and `manifest.json` in `output_dir`."""
     output_dir = Path(output_dir)
@@ -488,6 +503,16 @@ def write_bundle_docs(
                 "",
             ]
         )
+        if ocr_entries:
+            lines.extend(
+                [
+                    "## On-Screen Text (OCR)",
+                    "```text",
+                    format_ocr_entries(ocr_entries),
+                    "```",
+                    "",
+                ]
+            )
         prompt_path.write_text("\n".join(lines), encoding="utf-8")
 
     manifest_path = output_dir / "manifest.json"
@@ -550,6 +575,15 @@ def write_bundle_docs(
             "language": transcript.language,
             "segment_count": len(transcript.segments),
         },
+        "ocr": [
+            {
+                "frame_index": e.frame_index,
+                "timestamp": round(e.timestamp, 3),
+                "timestamp_hms": format_timestamp(e.timestamp),
+                "text": e.text,
+            }
+            for e in ocr_entries
+        ],
         "token_stats": stats.model_dump(mode="json"),
     }
     manifest_path.write_text(json.dumps(manifest_data, indent=2, ensure_ascii=False), encoding="utf-8")

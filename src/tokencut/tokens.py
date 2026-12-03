@@ -1,4 +1,4 @@
-"""Token and cost estimation across Gemini, Claude, and OpenAI multimodal models."""
+"""Token and cost estimation across Gemini 3/4, Claude Vision, and OpenAI models."""
 
 from __future__ import annotations
 
@@ -7,16 +7,16 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from tokencut.config import CompressionConfig, GridLayout, TargetModel
+from tokencut.config import CompressionConfig, GridLayout, TargetModel, align_tile_width
 from tokencut.media import VideoInfo
 
-# Gemini video token rates per second of source video
-GEMINI_VIDEO_TOKENS_PER_SEC_STANDARD = 258
-GEMINI_VIDEO_TOKENS_PER_SEC_LOW = 66
-GEMINI_AUDIO_TOKENS_PER_SEC = 32
-GEMINI_IMAGE_TOKENS_STANDARD = 258
+# Gemini 3 / 4 media_resolution token rates per second of source video
+GEMINI_VIDEO_TOKENS_PER_SEC_STANDARD = 280
+GEMINI_VIDEO_TOKENS_PER_SEC_LOW = 70
+GEMINI_AUDIO_TOKENS_PER_SEC = 25
+GEMINI_IMAGE_TOKENS_STANDARD = 280
 
-# Reference pricing: Gemini 2.5 Pro input rates (transparent estimate)
+# Reference pricing: Gemini Pro input rates (transparent estimate)
 _PRICE_UNDER_200K_PER_M = 1.25
 _PRICE_OVER_200K_PER_M = 2.50
 
@@ -30,6 +30,7 @@ class TokenStats(BaseModel):
     compressed_image_tokens_claude: int
     compressed_image_tokens_openai: int
     transcript_tokens: int
+    ocr_tokens: int = 0
     compressed_total_gemini: int
     compressed_total_claude: int
     compressed_total_openai: int
@@ -42,24 +43,24 @@ class TokenStats(BaseModel):
 
 
 def estimate_text_tokens(text: str) -> int:
-    """Estimate LLM tokens for text, accounting for Latin vs non-ASCII (e.g. Cyrillic)."""
+    """Estimate LLM tokens for text, accounting for Latin vs denser non-ASCII BPE (e.g. Cyrillic)."""
     if not text:
         return 0
     ascii_chars = sum(1 for ch in text if ord(ch) < 128)
     non_ascii_chars = len(text) - ascii_chars
-    estimated = (ascii_chars / 4.0) + (non_ascii_chars / 3.2)
+    estimated = (ascii_chars / 4.0) + (non_ascii_chars / 2.2)
     return max(1, math.ceil(estimated))
 
 
 def estimate_claude_image_tokens(width: int, height: int) -> int:
-    """Claude vision token estimate: ceil((W * H) / 750), capped at 1600 per image."""
+    """Claude Vision 28x28 patch token formula, capped at 1568 tokens on standard resolution."""
     if width <= 0 or height <= 0:
         return 0
-    return min(1600, max(1, math.ceil((width * height) / 750.0)))
+    return min(1568, max(1, math.ceil(width / 28.0) * math.ceil(height / 28.0)))
 
 
 def estimate_openai_image_tokens(width: int, height: int) -> int:
-    """OpenAI GPT-4o high-detail vision token formula: 85 + 170 * 512x512 tiles."""
+    """OpenAI GPT-4o/4.1 high-detail vision token formula: 85 + 170 * 512x512 tiles."""
     if width <= 0 or height <= 0:
         return 85
     w, h = float(width), float(height)
@@ -78,6 +79,13 @@ def estimate_openai_image_tokens(width: int, height: int) -> int:
     return 85 + 170 * (tiles_w * tiles_h)
 
 
+def estimate_openai_patch_tokens(width: int, height: int) -> int:
+    """OpenAI 32x32 patch vision token formula (`ceil(W/32) * ceil(H/32) * 1.2`)."""
+    if width <= 0 or height <= 0:
+        return 0
+    return max(1, math.ceil(math.ceil(width / 32.0) * math.ceil(height / 32.0) * 1.2))
+
+
 def _estimate_gemini_input_cost(tokens: int) -> float:
     """Estimate input USD using Gemini Pro reference tier (<200k vs >=200k tokens)."""
     rate = _PRICE_UNDER_200K_PER_M if tokens <= 200_000 else _PRICE_OVER_200K_PER_M
@@ -88,6 +96,7 @@ def calculate_token_stats(
     info: VideoInfo,
     grid_dimensions: list[tuple[int, int]],
     transcript_text: str,
+    ocr_text: str = "",
 ) -> TokenStats:
     """Compute exact token and cost metrics for a compressed video bundle."""
     duration = max(info.duration_sec, 0.0)
@@ -101,10 +110,12 @@ def calculate_token_stats(
     img_openai = sum(estimate_openai_image_tokens(w, h) for w, h in grid_dimensions)
 
     txt_tokens = estimate_text_tokens(transcript_text)
+    ocr_tok = estimate_text_tokens(ocr_text)
+    text_total = txt_tokens + ocr_tok
 
-    total_gemini = img_gemini + txt_tokens
-    total_claude = img_claude + txt_tokens
-    total_openai = img_openai + txt_tokens
+    total_gemini = img_gemini + text_total
+    total_claude = img_claude + text_total
+    total_openai = img_openai + text_total
 
     ratio_std = round(orig_std / max(1, total_gemini), 2)
     savings_std = round((1.0 - (total_gemini / orig_std)) * 100.0, 2)
@@ -119,6 +130,7 @@ def calculate_token_stats(
         compressed_image_tokens_claude=img_claude,
         compressed_image_tokens_openai=img_openai,
         transcript_tokens=txt_tokens,
+        ocr_tokens=ocr_tok,
         compressed_total_gemini=total_gemini,
         compressed_total_claude=total_claude,
         compressed_total_openai=total_openai,
@@ -139,7 +151,7 @@ def solve_frame_budget(
     tile_width: int,
     aspect_ratio: float,
 ) -> tuple[int, int]:
-    """Compute `(max_frames, adjusted_tile_width)` to stay within `token_budget` for `target_model`."""
+    """Compute `(max_frames, aligned_tile_width)` to stay within `token_budget` for `target_model`."""
     remaining_visual = max(0, token_budget - max(0, transcript_tokens))
     aspect = aspect_ratio if aspect_ratio > 0 else (9.0 / 16.0)
 
@@ -152,10 +164,11 @@ def solve_frame_budget(
             return estimate_claude_image_tokens(grid_w, grid_h)
         return estimate_openai_image_tokens(grid_w, grid_h)
 
-    tw = int(tile_width)
+    tw = align_tile_width(int(tile_width), target_model)
+    min_tw = 252 if target_model == TargetModel.CLAUDE else 256
     if target_model in (TargetModel.CLAUDE, TargetModel.OPENAI) and remaining_visual > 0:
-        while _grid_cost(tw) > remaining_visual and tw > 256:
-            tw = max(256, int(tw * 0.75))
+        while _grid_cost(tw) > remaining_visual and tw > min_tw:
+            tw = align_tile_width(max(min_tw, int(tw * 0.75)), target_model)
 
     cost_per_grid = max(1, _grid_cost(tw))
     max_grids = max(1, remaining_visual // cost_per_grid)
@@ -181,13 +194,13 @@ def estimate_dry_run(info: VideoInfo, config: CompressionConfig) -> dict[str, An
         chapters=info.chapters,
     )
 
-    # Heuristic expected kept interval in seconds per preset
     avg_interval_by_preset = {
         "balanced": 20.0,
         "lecture": 30.0,
         "coding": 18.0,
         "podcast": 60.0,
         "dynamic": 8.0,
+        "ocr": 18.0,
     }
     avg_interval = avg_interval_by_preset.get(config.preset.value, 20.0)
     est_keyframes = max(1, int(math.ceil(duration / avg_interval)))
@@ -196,8 +209,9 @@ def estimate_dry_run(info: VideoInfo, config: CompressionConfig) -> dict[str, An
     aspect = (info.height / info.width) if info.width > 0 else (9.0 / 16.0)
     effective_tile_w = config.tile_width
 
-    # Approximate spoken rate ~2.2 words/sec -> ~3.0 tokens/sec if audio present
-    est_transcript_tokens = int(round(duration * 3.0)) if (info.has_audio and config.transcribe) else 0
+    # Russian BPE text runs ~5.5 tok/s vs ~3.0 tok/s for English speech
+    speech_rate = 5.5 if (config.language and config.language.lower().startswith("ru")) else 3.0
+    est_transcript_tokens = int(round(duration * speech_rate)) if (info.has_audio and config.transcribe) else 0
 
     if config.token_budget is not None:
         budget_frames, effective_tile_w = solve_frame_budget(

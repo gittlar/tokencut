@@ -59,6 +59,19 @@ class PresetName(str, Enum):
     CODING = "coding"
     PODCAST = "podcast"
     DYNAMIC = "dynamic"
+    OCR = "ocr"
+
+
+def align_tile_width(tile_width: int, target_model: TargetModel) -> int:
+    """Snap `tile_width` down to a native patch multiple for Claude (28px) or OpenAI (32px)."""
+    tw = int(tile_width)
+    if target_model == TargetModel.CLAUDE:
+        aligned = (tw // 28) * 28
+        return max(252, aligned)
+    if target_model == TargetModel.OPENAI:
+        aligned = (tw // 32) * 32
+        return max(256, aligned)
+    return tw
 
 
 @dataclass(frozen=True)
@@ -91,6 +104,7 @@ PRESET_DESCRIPTIONS: dict[PresetName, str] = {
     PresetName.CODING: "High readability for small IDE text and localized terminal changes.",
     PresetName.PODCAST: "Aggressive frame deduplication focused primarily on spoken transcript.",
     PresetName.DYNAMIC: "Higher sampling rate for fast-paced tutorials, demos, or action.",
+    PresetName.OCR: "Grayscale high-contrast enhancement tuned for sharp screen text & code.",
 }
 
 
@@ -105,6 +119,7 @@ PRESETS: dict[PresetName, dict[str, Any]] = {
         "grid": "3x3",
         "tile_width": 480,
         "ignore_webcam": True,
+        "ocr_enhance": False,
     },
     PresetName.LECTURE: {
         "sample_fps": 0.5,
@@ -116,6 +131,7 @@ PRESETS: dict[PresetName, dict[str, Any]] = {
         "grid": "2x2",
         "tile_width": 640,
         "ignore_webcam": True,
+        "ocr_enhance": False,
     },
     PresetName.CODING: {
         "sample_fps": 1.0,
@@ -127,6 +143,7 @@ PRESETS: dict[PresetName, dict[str, Any]] = {
         "grid": "2x2",
         "tile_width": 768,
         "ignore_webcam": True,
+        "ocr_enhance": False,
     },
     PresetName.PODCAST: {
         "sample_fps": 0.25,
@@ -138,6 +155,7 @@ PRESETS: dict[PresetName, dict[str, Any]] = {
         "grid": "3x3",
         "tile_width": 384,
         "ignore_webcam": True,
+        "ocr_enhance": False,
     },
     PresetName.DYNAMIC: {
         "sample_fps": 2.0,
@@ -149,6 +167,19 @@ PRESETS: dict[PresetName, dict[str, Any]] = {
         "grid": "3x3",
         "tile_width": 480,
         "ignore_webcam": False,
+        "ocr_enhance": False,
+    },
+    PresetName.OCR: {
+        "sample_fps": 0.5,
+        "change_threshold": 0.06,
+        "region_weight": 0.70,
+        "min_interval_sec": 2.0,
+        "max_gap_sec": 60.0,
+        "dedup_window": 1,
+        "grid": "2x2",
+        "tile_width": 784,
+        "ignore_webcam": True,
+        "ocr_enhance": True,
     },
 }
 
@@ -169,6 +200,8 @@ class CompressionConfig(BaseModel):
     tile_width: int = Field(default=480, ge=128, le=1920)
     jpeg_quality: int = Field(default=82, ge=30, le=100)
     ignore_webcam: bool = True
+    ocr_enhance: bool = False
+    extract_ocr: bool = False
     transcribe: bool = True
     whisper_model: str = "base"
     whisper_device: str = "auto"

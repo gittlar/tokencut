@@ -15,6 +15,7 @@ import numpy as np
 
 from tokencut.config import CompressionConfig
 from tokencut.media import VideoInfo, format_timestamp
+from tokencut.ocr import enhance_frame_for_ocr
 
 _ANALYSIS_W = 160
 _ANALYSIS_H = 90
@@ -102,15 +103,25 @@ def compute_visual_change(
     return float(min(1.0, max(0.0, score)))
 
 
-def _encode_frame_jpeg(bgr_frame: np.ndarray, tile_width: int, jpeg_quality: int) -> bytes:
-    """Resize frame preserving aspect ratio and encode to JPEG bytes."""
-    h, w = bgr_frame.shape[:2]
+def _encode_frame_jpeg(
+    bgr_frame: np.ndarray,
+    tile_width: int,
+    jpeg_quality: int,
+    ocr_enhance: bool = False,
+) -> bytes:
+    """Optionally apply OCR contrast enhancement (1-ch grayscale), resize, and encode JPEG."""
+    source_frame = (
+        cv2.cvtColor(enhance_frame_for_ocr(bgr_frame), cv2.COLOR_BGR2GRAY)
+        if ocr_enhance
+        else bgr_frame
+    )
+    h, w = source_frame.shape[:2]
     if w != tile_width and w > 0:
         scale = tile_width / float(w)
         target_h = max(2, int(round(h * scale)))
-        resized = cv2.resize(bgr_frame, (tile_width, target_h), interpolation=cv2.INTER_AREA)
+        resized = cv2.resize(source_frame, (tile_width, target_h), interpolation=cv2.INTER_AREA)
     else:
-        resized = bgr_frame
+        resized = source_frame
 
     ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
     if not ok:
@@ -279,7 +290,12 @@ def _sample_window(
                     reason = "heartbeat"
 
             if reason is not None:
-                jpeg_bytes = _encode_frame_jpeg(frame, config.tile_width, config.jpeg_quality)
+                jpeg_bytes = _encode_frame_jpeg(
+                    frame,
+                    config.tile_width,
+                    config.jpeg_quality,
+                    ocr_enhance=config.ocr_enhance,
+                )
                 keyframes.append(
                     Keyframe(
                         timestamp=min(t, window_end) if window_end > 0 else t,

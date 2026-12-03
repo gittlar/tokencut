@@ -1,8 +1,9 @@
-"""MCP server exposing TokenCut video compression tools for AI agents."""
+"""MCP server exposing TokenCut video compression and two-stage zoom tools for AI agents."""
 
 from __future__ import annotations
 
 import json
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,9 @@ from tokencut.media import format_timestamp, parse_timestamp, probe_video
 from tokencut.pipeline import compress_video
 from tokencut.remote import is_url, probe_remote_video
 from tokencut.tokens import estimate_dry_run
+from tokencut.zoom import CropBox
+from tokencut.zoom import extract_hq_frame as run_extract_hq_frame
+from tokencut.zoom import zoom_video_interval as run_zoom_video_interval
 
 try:
     from mcp.server.mcpserver import MCPServer
@@ -31,9 +35,11 @@ def create_mcp_server() -> MCPServer:
     mcp = MCPServer(
         name="tokencut",
         instructions=(
-            "Compress long local videos or remote URLs (e.g. YouTube) into token-efficient "
-            "contact-sheet grids, single-file AI PDFs, timestamped speech transcripts, and "
-            "optional 1-FPS MP4 files for multimodal LLMs."
+            "Two-stage multimodal video workflow: "
+            "(1) Start with `compress_video_for_llm` (or `estimate_video_tokens`) to get "
+            "token-efficient contact-sheet grids, speech transcripts, and optional OCR text. "
+            "(2) If tiny code, UI text, or fast motion needs closer inspection at a specific "
+            "timestamp, call `extract_hq_frame` or `zoom_video_interval` (both support ROI crop)."
         ),
     )
 
@@ -41,7 +47,7 @@ def create_mcp_server() -> MCPServer:
         description=(
             "Compress a long local video or remote URL (e.g. YouTube) into an LLM-ready "
             "contact-sheet bundle, single-file AI PDF, and/or 1-FPS MP4. Supports time "
-            "slicing (start/end), strict token_budget targeting, chapters, and parallel workers."
+            "slicing (start/end), strict token_budget targeting, chapters, local OCR, and parallel workers."
         )
     )
     def compress_video_for_llm(
@@ -58,6 +64,8 @@ def create_mcp_server() -> MCPServer:
         subtitles_path: str | None = None,
         transcribe: bool = True,
         ignore_webcam: bool | None = None,
+        extract_ocr: bool = False,
+        ocr_enhance: bool | None = None,
     ) -> str:
         preset_enum = PresetName(preset.lower())
         mode_enum = OutputMode(mode.lower())
@@ -74,6 +82,8 @@ def create_mcp_server() -> MCPServer:
             subtitles_path=Path(subtitles_path) if subtitles_path else None,
             transcribe=transcribe,
             ignore_webcam=ignore_webcam,
+            extract_ocr=extract_ocr,
+            ocr_enhance=ocr_enhance,
         )
         source: str | Path = video_path if is_url(video_path) else Path(video_path)
         result = compress_video(
@@ -87,6 +97,7 @@ def create_mcp_server() -> MCPServer:
             "duration_sec": round(result.duration_sec, 2),
             "duration_hms": format_timestamp(result.duration_sec),
             "chapters_count": result.chapters_count,
+            "ocr_entries_count": result.ocr_entries_count,
             "keyframes_count": result.keyframes_count,
             "grids_count": result.grids_count,
             "grid_paths": [str(p) for p in result.grid_paths],
@@ -140,6 +151,77 @@ def create_mcp_server() -> MCPServer:
             "token_stats": est["token_stats"].model_dump(mode="json"),
         }
         return json.dumps(payload, indent=2, ensure_ascii=False)
+
+    @mcp.tool(
+        description=(
+            "Stage-2 close-up: extract a single high-resolution JPEG frame at `timestamp` "
+            "(with optional normalized ROI `crop='x,y,w,h'` and `ocr_enhance`) to inspect tiny text or UI."
+        )
+    )
+    def extract_hq_frame(
+        video_path: str,
+        timestamp: str,
+        output_path: str | None = None,
+        max_width: int = 1920,
+        crop: str | None = None,
+        ocr_enhance: bool = False,
+    ) -> str:
+        src = Path(video_path)
+        ts_sec = parse_timestamp(timestamp)
+        crop_box = CropBox.parse(crop) if crop else None
+        out = (
+            Path(output_path)
+            if output_path
+            else Path(tempfile.gettempdir()) / f"{src.stem}_hq_{int(round(ts_sec))}s.jpg"
+        )
+        res = run_extract_hq_frame(
+            video_path=src,
+            timestamp_sec=ts_sec,
+            output_path=out,
+            max_width=max_width,
+            crop=crop_box,
+            ocr_enhance=ocr_enhance,
+        )
+        return json.dumps(res, indent=2, ensure_ascii=False)
+
+    @mcp.tool(
+        description=(
+            "Stage-2 close-up: sample up to `max_frames` densely inside `[start, end]` "
+            "into high-res contact sheets (with optional normalized ROI `crop='x,y,w,h'` and `ocr_enhance`)."
+        )
+    )
+    def zoom_video_interval(
+        video_path: str,
+        start: str,
+        end: str,
+        output_dir: str | None = None,
+        max_frames: int = 16,
+        grid: str = "2x2",
+        tile_width: int = 768,
+        crop: str | None = None,
+        ocr_enhance: bool = False,
+    ) -> str:
+        src = Path(video_path)
+        s_sec = parse_timestamp(start)
+        e_sec = parse_timestamp(end)
+        crop_box = CropBox.parse(crop) if crop else None
+        out_dir = (
+            Path(output_dir)
+            if output_dir
+            else Path(tempfile.gettempdir()) / f"{src.stem}_zoom_{int(s_sec)}_{int(e_sec)}"
+        )
+        res = run_zoom_video_interval(
+            video_path=src,
+            start_sec=s_sec,
+            end_sec=e_sec,
+            output_dir=out_dir,
+            max_frames=max_frames,
+            grid=grid,
+            tile_width=tile_width,
+            crop=crop_box,
+            ocr_enhance=ocr_enhance,
+        )
+        return json.dumps(res, indent=2, ensure_ascii=False)
 
     @mcp.tool(description="List all built-in TokenCut compression presets and their parameters.")
     def list_presets() -> str:
